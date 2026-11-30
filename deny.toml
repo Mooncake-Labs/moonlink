@@ -36,7 +36,7 @@ ignore = [
     { id = "RUSTSEC-2026-0435", reason = "the affected TBinaryInputProtocol read_bytes/read_string are not called anywhere in the graph. parquet 56.2 decodes footers with its own bounded TCompactSliceInputProtocol and uses the thrift crate's compact reader only for page headers, of files moonlink wrote itself (the LoadFiles and GetParquetMetadatas RPCs are rejected); iceberg uses thrift only for output. The fix needs parquet 58.4, an arrow/parquet major bump tied to the iceberg pin" },
     { id = "RUSTSEC-2026-0194", reason = "CPU denial of service on hostile XML; quick-xml parses responses of the configured object store (opendal and reqsign, pinned by iceberg) and, with the profile-test feature only, pprof's flamegraphs. The fix needs quick-xml 0.41, which none of them accept" },
     { id = "RUSTSEC-2026-0195", reason = "memory denial of service on hostile XML; same quick-xml users and constraint as RUSTSEC-2026-0194" },
-    { id = "RUSTSEC-2026-0595", reason = "plaintext bloom filters only affect encrypted Parquet; no crate in the graph enables parquet's encryption feature, so moonlink never writes encrypted files. The fix needs a parquet major newer than the ^56.2 that iceberg 0.7 requires" },
+    { id = "RUSTSEC-2026-0595", reason = "plaintext bloom filters only affect encrypted Parquet; moonlink never enables Parquet bloom filters, and no crate in the graph enables parquet's encryption feature, so moonlink never writes encrypted files. The fix needs a parquet major newer than the ^56.2 that iceberg 0.7 requires" },
 ]
 
 # TODO(hjiang): Resolve all duplicate dependencies.
