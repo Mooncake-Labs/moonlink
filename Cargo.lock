@@ -1331,9 +1331,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_backend"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_connectors"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_error"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_metadata_store"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "moonlink",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_proto"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "prost",
@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_rpc"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_service"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_table_metadata"
-version = "0.0.1"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "more-asserts",
@@ -5253,9 +5253,9 @@ checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
 
 [[package]]
 name = "url"
-version = "2.5.7"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08bc136a29a3d1758e07a9cca267be308aeebf5cfd5a10f3f67ab2097683ef5b"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
