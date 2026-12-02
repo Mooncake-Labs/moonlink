@@ -373,6 +373,14 @@ impl ReplicationClient {
         Ok(stream)
     }
 
+    async fn server_version_num(&self) -> Result<i32, ReplicationClientError> {
+        let row = self
+            .postgres_client
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .await?;
+        Ok(row.get(0))
+    }
+
     /// Returns a vector of columns of a table, optionally filtered by a publication's column list
     pub async fn get_column_schemas(
         &self,
@@ -380,8 +388,9 @@ impl ReplicationClient {
         table_name: &TableName,
         publication: Option<&str>,
     ) -> Result<Vec<ColumnSchema>, ReplicationClientError> {
-        let (pub_cte, pub_pred) = if let Some(publication) = publication {
-            (
+        // Publication column lists and pg_publication_rel.prattrs were added in PostgreSQL 15.
+        let (pub_cte, pub_pred) = match publication {
+            Some(publication) if self.server_version_num().await? >= 150_000 => (
                 format!(
                     "with pub_attrs as (
                         select unnest(r.prattrs) AS pub_attnum
@@ -399,9 +408,8 @@ impl ReplicationClient {
                     else (a.attnum in (select pub_attnum from pub_attrs))
                     end
                 )",
-            )
-        } else {
-            ("".into(), "")
+            ),
+            _ => (String::new(), ""),
         };
 
         let column_info_query = format!(

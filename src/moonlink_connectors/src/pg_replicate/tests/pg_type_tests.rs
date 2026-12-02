@@ -1,6 +1,8 @@
 #![cfg(feature = "connector-pg")]
 
-use super::test_utils::{create_replication_client, setup_connection, TestResources};
+use super::test_utils::{
+    create_replication_client, fetch_table_schema, setup_connection, TestResources,
+};
 use crate::pg_replicate::conversions::text::TextFormatConverter;
 use crate::pg_replicate::table::TableName;
 use serial_test::serial;
@@ -40,6 +42,57 @@ async fn get_table_id(client: &tokio_postgres::Client, table_name: &str) -> u32 
         }
     }
     panic!("Table not found: {}", table_name);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn test_publication_column_schemas() {
+    const TABLE: &str = "test_publication_column_schemas";
+    const PUBLICATION: &str = "test_publication_column_schemas_pub";
+
+    let mut resources = TestResources::new(setup_connection().await);
+    resources.add_table(TABLE);
+    resources.add_publication(PUBLICATION);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {PUBLICATION};
+             DROP TABLE IF EXISTS public.{TABLE};
+             CREATE TABLE public.{TABLE} (id integer PRIMARY KEY, payload text);
+             ALTER TABLE public.{TABLE} REPLICA IDENTITY FULL;
+             CREATE PUBLICATION {PUBLICATION} FOR TABLE public.{TABLE} WITH (publish = 'insert');"
+        ))
+        .await
+        .unwrap();
+
+    let schema = fetch_table_schema(PUBLICATION, TABLE).await;
+    let columns: Vec<_> = schema
+        .column_schemas
+        .iter()
+        .map(|column| column.name.as_str())
+        .collect();
+    assert_eq!(columns, ["id", "payload"]);
+
+    let version: i32 = client
+        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .await
+        .unwrap()
+        .get(0);
+    if version >= 150_000 {
+        client
+            .batch_execute(&format!(
+                "ALTER PUBLICATION {PUBLICATION} SET TABLE public.{TABLE} (id);"
+            ))
+            .await
+            .unwrap();
+        let schema = fetch_table_schema(PUBLICATION, TABLE).await;
+        let columns: Vec<_> = schema
+            .column_schemas
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        assert_eq!(columns, ["id"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
