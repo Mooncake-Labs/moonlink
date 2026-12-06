@@ -19,12 +19,12 @@ license = "LicenseRef-BSL-1.1"
 
 [workspace.dependencies]
 anyhow = "1.0"
-arrow = { version = "56", default-features = false, features = [
+arrow = { version = "60", default-features = false, features = [
   "canonical_extension_types",
 ] }
-arrow-array = "56"
+arrow-array = "60"
 arrow-buffer = "56"
-arrow-ipc = "56"
+arrow-ipc = "60"
 arrow-schema = { version = "56", features = ["serde"] }
 async-stream = "0.3"
 async-trait = "0.1"
@@ -60,7 +60,7 @@ nix = { version = "0.30", default-features = false, features = ["fs"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 opendal = { version = "0.54", default-features = false, features = ["layers-throttle"] }
-parquet = { version = "56", default-features = false, features = [
+parquet = { version = "60", default-features = false, features = [
   "arrow",
   "async",
   "arrow_canonical_extension_types",
