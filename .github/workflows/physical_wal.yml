@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: swatinem/rust-cache@v2
       - name: Connector unit tests and executable
-        run: cargo test --locked -p moonlink_connectors --lib --bins --features physical-integration -- --skip physical_test::
+        run: >-
+          cargo test --locked -p moonlink_connectors --lib --bins
+          --features physical-integration -- --skip physical_test::
       - name: PostgreSQL 14 through 19 with wal_level=replica
         run: scripts/test-physical.sh
