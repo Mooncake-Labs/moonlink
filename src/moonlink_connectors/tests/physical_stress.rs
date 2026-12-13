@@ -1,4 +1,4 @@
-//! Run only via scripts/test-physical.sh --stress on a disposable primary.
+//! Run only via scripts/test-physical.sh on a disposable primary.
 #![cfg(all(feature = "physical-integration", unix))]
 use futures::TryStreamExt;
 use moonlink_connectors::pg_replicate::{physical::PhysicalMirror, table::TableName};
@@ -12,6 +12,18 @@ use std::{
 use tokio::time::sleep;
 use tokio_postgres::{types::PgLsn, Client, NoTls};
 mod common;
+#[path = "physical_stress/history.rs"]
+mod history;
+
+fn setting(key: &str, default: usize, max: usize) -> usize {
+    let value = match env::var(key) {
+        Ok(s) => s.parse().unwrap_or_else(|_| panic!("invalid {key}")),
+        Err(env::VarError::NotPresent) => default,
+        Err(e) => panic!("{key}: {e}"),
+    };
+    assert!((1..=max).contains(&value), "{key} must be 1..={max}");
+    value
+}
 
 async fn connect() -> Client {
     let (client, connection) = tokio_postgres::connect(&env::var("DATABASE_URL").unwrap(), NoTls)
@@ -118,7 +130,9 @@ async fn crash_replay_and_verify_iceberg() {
         .unwrap_or_else(|_| "270000".into())
         .parse()
         .unwrap();
-    assert!(count >= 4096);
+    let clients = setting("PHYSICAL_STRESS_WRITERS", 8, 80);
+    let rounds = setting("PHYSICAL_STRESS_ROUNDS", 100, 10_000);
+    assert!(count >= 4096 && count >= (clients * 512) as i32);
     let root = tempfile::tempdir().unwrap();
     let client = connect().await;
     client
@@ -184,11 +198,11 @@ async fn crash_replay_and_verify_iceberg() {
     mirror.catch_up(&client, &mut peak).await;
     let start = Instant::now();
     let mut writers = tokio::task::JoinSet::new();
-    for writer in 0..8 {
+    for writer in 0..clients {
         writers.spawn(async move {
             let c = connect().await;
             c.batch_execute("SET wal_compression=on").await.unwrap();
-            for round in 0..100 {
+            for round in 0..rounds {
                 let first = 1 + writer * 512 + (round % 16) * 32;
                 let last = first + 31;
                 let end = if round % 7 == 0 { "ROLLBACK" } else { "COMMIT" };
@@ -215,7 +229,7 @@ async fn crash_replay_and_verify_iceberg() {
         }
     }
     mirror.catch_up(&client, &mut peak).await;
-    eprintln!("Eight writers, 800 mixed transactions through durable feedback in {:.2}s, peak sampled RSS {} KiB", start.elapsed().as_secs_f64(),peak);
+    eprintln!("{clients} writers, {} mixed transactions through durable feedback in {:.2}s, peak sampled RSS {} KiB", clients * rounds,start.elapsed().as_secs_f64(),peak);
     mirror.stop(&client, false).await;
 
     // Reopen from disk and compare every live value byte-for-byte, including
@@ -265,13 +279,12 @@ async fn commit_to_buffered_read() {
     use tokio::time::{interval, timeout, MissedTickBehavior};
 
     assert_eq!(env::var("MOONLINK_DISPOSABLE_STRESS").as_deref(), Ok("1"));
-    let writers: usize = env::var("PHYSICAL_FRESHNESS_WRITERS")
-        .unwrap_or_else(|_| "1".into())
-        .parse()
-        .unwrap();
-    assert!((1..=16).contains(&writers));
-    const WRITES: usize = 200;
-    let count = WRITES * writers;
+    let writers = setting("PHYSICAL_FRESHNESS_WRITERS", 1, 80);
+    let writes = setting("PHYSICAL_FRESHNESS_WRITES", 200, 10_000);
+    let interval_ms = setting("PHYSICAL_FRESHNESS_INTERVAL_MS", 100, 1000) as u64;
+    let count = writes * writers;
+    let budget = Duration::from_secs(40) + Duration::from_millis(interval_ms * writes as u64);
+    eprintln!("Freshness: {writers} writers x {writes} inserts at {interval_ms} ms intervals");
     let root = tempfile::tempdir().unwrap();
     let client = connect().await;
     client
@@ -295,23 +308,26 @@ async fn commit_to_buffered_read() {
     let reader = mirror.reader();
     let flush = mirror.resources().table_event_manager.subscribe_flush_lsn();
     let (stop, done) = tokio::sync::oneshot::channel();
-    let run = mirror.run_until(async {
+    // The synchronous Parquet verifier must not stop the WAL consumer every
+    // time it scans. The full scan still counts against end-to-end freshness.
+    let run = tokio::spawn(mirror.run_until(async {
         let _ = done.await;
-    });
+    }));
     let exercise = async {
         let mut clients = Vec::new();
         for _ in 0..writers {
             clients.push(connect().await);
         }
         let mut jobs = tokio::task::JoinSet::new();
+        let started = Instant::now();
         for (worker, client) in clients.into_iter().enumerate() {
             jobs.spawn(async move {
-                let mut committed = Vec::with_capacity(WRITES);
-                let mut pace = interval(Duration::from_millis(100));
+                let mut committed = Vec::with_capacity(writes);
+                let mut pace = interval(Duration::from_millis(interval_ms));
                 pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                for n in 0..WRITES {
+                for n in 0..writes {
                     pace.tick().await;
-                    let id = (worker * WRITES + n) as i32;
+                    let id = (worker * writes + n) as i32;
                     client
                         .batch_execute(&format!(
                             "BEGIN; INSERT INTO fresh VALUES({id},'value-{id}'); COMMIT"
@@ -326,8 +342,11 @@ async fn commit_to_buffered_read() {
         let mut observed = vec![None; count];
         let mut previous = None;
         let mut before_first_flush = 0;
+        let mut max_scan = Duration::ZERO;
+        let mut scans = 0;
         loop {
             let read = reader.try_read(None).await.unwrap();
+            let acquired = Instant::now();
             if previous.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &read)) {
                 let mut present = vec![false; count];
                 common::visit_read(&read, |id, value| {
@@ -338,10 +357,12 @@ async fn commit_to_buffered_read() {
                     );
                 });
                 let returned = Instant::now();
+                scans += 1;
+                max_scan = max_scan.max(returned.duration_since(acquired));
                 let unflushed = *flush.borrow() == 0;
                 for (first, found) in observed.iter_mut().zip(&present) {
                     if *found && first.is_none() {
-                        *first = Some(returned);
+                        *first = Some((acquired, returned));
                         before_first_flush += usize::from(unflushed);
                     }
                     assert!(first.is_none() || *found, "committed row disappeared");
@@ -358,14 +379,21 @@ async fn commit_to_buffered_read() {
             "no rows returned before the first Iceberg flush"
         );
         let mut latencies = Vec::with_capacity(count);
+        let mut acquisitions = Vec::with_capacity(count);
+        let mut last = started;
         while let Some(job) = jobs.join_next().await {
             for (id, commit) in job.unwrap() {
-                let elapsed = observed[id].unwrap().saturating_duration_since(commit);
-                latencies.push(elapsed);
+                last = last.max(commit);
+                let (acquired, returned) = observed[id].unwrap();
+                acquisitions.push(acquired.saturating_duration_since(commit));
+                latencies.push(returned.saturating_duration_since(commit));
             }
         }
         assert_eq!(latencies.len(), count);
         latencies.sort_unstable();
+        acquisitions.sort_unstable();
+        eprintln!("{} verified states, longest scan {max_scan:?}, p99 to acquire a containing state {:?}, {:.0} acknowledged commits/s",
+            scans, acquisitions[(count * 99).div_ceil(100)-1], count as f64 / last.duration_since(started).as_secs_f64());
         let percentile = |p: usize| latencies[(count * p).div_ceil(100) - 1];
         let within = latencies
             .iter()
@@ -375,11 +403,9 @@ async fn commit_to_buffered_read() {
         stop.send(()).unwrap();
         percentile(99)
     };
-    let (result, p99) = timeout(Duration::from_secs(60), async {
-        tokio::join!(run, exercise)
-    })
-    .await
-    .expect("timed out waiting for buffered reads");
-    result.unwrap();
+    let (result, p99) = timeout(budget, async { tokio::join!(run, exercise) })
+        .await
+        .expect("timed out waiting for buffered reads");
+    result.unwrap().unwrap();
     assert!(p99 <= Duration::from_millis(200), "p99 exceeded 200 ms");
 }

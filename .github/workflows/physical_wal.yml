@@ -49,6 +49,12 @@ jobs:
           PHYSICAL_STRESS_DEBUG: "1"
           PHYSICAL_STRESS_ROWS: "16384"
         run: scripts/test-physical.sh --stress 17
+      - name: Compare buffered snapshots with PostgreSQL transaction history
+        env:
+          PHYSICAL_STRESS_DEBUG: "1"
+          PHYSICAL_HISTORY_WRITERS: "8"
+          PHYSICAL_HISTORY_ROUNDS: "50"
+        run: scripts/test-physical.sh --history 17
       - name: PostgreSQL commit to live buffer read within 200 ms at p99
         env:
           PHYSICAL_STRESS_DEBUG: "1"

@@ -103,11 +103,48 @@ Regression coverage also checks the following cases.
 scripts/test-physical.sh --freshness 17
 PHYSICAL_FRESHNESS_WRITERS=8 scripts/test-physical.sh --freshness 17
 PHYSICAL_FRESHNESS_WRITERS=16 scripts/test-physical.sh --freshness 17
+PHYSICAL_FRESHNESS_WRITERS=64 PHYSICAL_FRESHNESS_WRITES=1000 PHYSICAL_FRESHNESS_INTERVAL_MS=10 scripts/test-physical.sh --freshness 17
+PHYSICAL_FRESHNESS_WRITERS=80 PHYSICAL_FRESHNESS_WRITES=7500 PHYSICAL_FRESHNESS_INTERVAL_MS=2 scripts/test-physical.sh --freshness 17
+PHYSICAL_FRESHNESS_WRITERS=80 PHYSICAL_FRESHNESS_WRITES=10000 PHYSICAL_FRESHNESS_INTERVAL_MS=1 scripts/test-physical.sh --freshness 17
 ```
 
-This release test runs the physical mirror and a live union reader in one process against a disposable primary. Each writer commits 200 individual inserts at 100 ms intervals. The reader polls the latest read state every 2 ms, scans each new state and checks the values. Timing starts when PostgreSQL acknowledges a commit and ends when a scan has returned its row. This includes read materialization and scanning. The test reports p50, p95, p99, maximum and the number of commits returned within 200 ms. It fails if p99 exceeds 200 ms, a row disappears or duplicates, or no row is readable before the first Iceberg flush.
+This release test runs the physical mirror and a live union reader on separate tasks in one process against a disposable primary. By default each writer commits 200 individual inserts at 100 ms intervals. The reader waits 2 ms between polls, scans each new state and checks the values. Timing starts when the client receives PostgreSQL's commit acknowledgement and ends when a scan has returned its row. This includes read materialization and scanning. The test reports p50, p95, p99, maximum and the number of commits returned within 200 ms. It fails if p99 exceeds 200 ms, a row disappears or duplicates, or no row is readable before the first Iceberg flush.
+
+The last command is a saturation test and can fail the latency assertion. Use the reported acknowledgement rate because each writer awaits its previous commit. The acquisition p99 measures when the scanner first obtained a state that contained each row. It includes polling delays and time spent on previous scans. Only the completed scan counts for the 200 ms target.
 
 The physical version matrix also verifies that open and aborted transactions stay invisible, that an unrelated commit can satisfy a WAL position requested by a reader, and that a live read ahead of the durable checkpoint recovers exactly once.
+
+#### Checking transaction visibility against PostgreSQL
+
+```sh
+scripts/test-physical.sh --history 17
+PHYSICAL_HISTORY_WRITERS=32 PHYSICAL_HISTORY_ROUNDS=1000 scripts/test-physical.sh --history 17
+```
+
+The [history test](src/moonlink_connectors/tests/physical_stress/history.rs) checks a stronger property than final table equality. Every observed live state must equal the result of applying a whole prefix of the source commits, and successive observations may never go backwards.
+
+Each writer changes its own eight keys. After upserts, savepoints, TOAST writes and a delete, it increments a shared counter in the mirrored table. PostgreSQL holds the counter row lock until the transaction ends. Other writers can change their own keys concurrently but must wait to increment that counter. A rollback undoes the increment. Thus counter value N identifies the first N committed transactions. In the same transaction, SQL records the eight resulting source values (including missing keys) in a separate history table. This table is queried directly on PostgreSQL.
+
+For each sampled state, the verifier reads its counter and reconstructs the corresponding expected rows from SQL history. It rejects a missing or duplicate key, wrong value, extra row, missing history or decreasing version. Using the current PostgreSQL table for this comparison would be incorrect because it could already contain later commits.
+
+The first 64 transactions run one at a time. After each, a separate logged write forces WAL through the boundary and the test waits for that position before checking the exact version. Concurrent writers then run while a separate TOAST transaction remains open. The reader checks new states and a final fenced view. Lastly, a 12 MiB transaction crosses the streamed writer threshold. Every sampled scan must contain either all its rows and the new counter or the complete preceding state. The test reopens Iceberg and compares with both history and the quiescent source. Concurrent sampling can miss short-lived states.
+
+#### Why checkpoint recovery preserves committed changes
+
+For one supported heap with fixed schema, an unchanged timeline, exclusive target ownership and intact durable storage, the recovery argument uses three positions.
+
+* **C** is the decoder boundary saved in SQLite, including heap, TOAST and pending records through C.
+* **A** is the last table commit included in that checkpoint, or zero before any publication.
+* **D** is the commit position in the published Iceberg snapshot.
+
+The required inequalities are **slot feedback ≤ C**, **A ≤ C** and **A ≤ D**. D can be ahead of C after a crash. An open transaction can have records before C and a commit after C.
+
+1. [Bootstrap](src/moonlink_connectors/src/pg_replicate/physical/mirror.rs) fences writers while acquiring a repeatable-read snapshot and a WAL boundary. The initial copy and later WAL start from the same cut.
+2. [The worker](src/moonlink_connectors/src/pg_replicate/physical/mirror/worker.rs) stages heap and TOAST records by XID. An abort discards them. A commit merges surviving children in WAL order, reconstructs old and new rows and enqueues one commit after all changes. A reader may lag. Its snapshot must end on a commit boundary.
+3. [Checkpoint publication](src/moonlink_connectors/src/pg_replicate/physical/mirror.rs) waits for Iceberg through A. A savepoint excludes later read-ahead from the [atomic SQLite commit](src/moonlink_connectors/src/pg_replicate/physical/mirror/state.rs). Only then can the mirror acknowledge C. Read-ahead is reapplied locally with duplicate output suppressed.
+4. Before SQLite commits, a crash leaves the old C and its pending records. PostgreSQL retains subsequent WAL. Replaying it rebuilds the local index, and commits through D produce no second output. After SQLite commits, resumption starts at the new C even if feedback was interrupted. A checkpoint ahead of Iceberg or a physical slot ahead of local state causes recovery to stop.
+
+The [live tests](src/moonlink_connectors/src/pg_replicate/tests/physical_test.rs) force publication before local commit, read-ahead during publication, an invalid streamed transaction and a disconnected writer. These checks depend on correct WAL and value decoding, atomic storage publication and retained WAL. They do not establish a latency bound or cover arbitrary corruption, schema changes or failover.
 
 #### Stress and process recovery
 
@@ -116,13 +153,15 @@ Run on a Unix host with Docker, Bash, OpenSSL, `ps`, `kill` and several GiB of f
 ```sh
 scripts/test-physical.sh --stress 17
 PHYSICAL_STRESS_ROWS=1000000 scripts/test-physical.sh --stress 17
+PHYSICAL_STRESS_ROWS=3000000 scripts/test-physical.sh --stress 17
+PHYSICAL_STRESS_ROWS=2000000 PHYSICAL_STRESS_DISTINCT=1 PHYSICAL_STRESS_WRITERS=32 PHYSICAL_STRESS_ROUNDS=500 scripts/test-physical.sh --stress 17
 PHYSICAL_STRESS_DISTINCT=1 scripts/test-physical.sh --stress 17
 PHYSICAL_STRESS_DEBUG=1 PHYSICAL_STRESS_ROWS=16384 scripts/test-physical.sh --stress 17
 ```
 
 The default value repeats the key's MD5 digest 32 times. The distinct variant generates 32 different digests per row. Each run waits for durable physical slot feedback, kills the mirror with SIGKILL while a transaction is open, commits it offline, restarts, terminates the slot's walsender and checks automatic reconnection. Eight clients then execute 800 transactions with upserts, TOAST, savepoints, deletes and rollbacks. After SIGTERM the test reopens the warehouse, applies position deletes and deletion vectors, and compares every live key and value with PostgreSQL. Extra, duplicate, missing and mismatched rows fail the test.
 
-Reported times include source SQL, replication, Iceberg persistence and slot feedback. RSS is sampled from the CLI process. The SQLite file measurement excludes journal files and the warehouse. Use the same release build, host and data distribution for comparisons.
+Set `PHYSICAL_STRESS_WRITERS` and `PHYSICAL_STRESS_ROUNDS` to vary the client count and transactions per client. Allow at least 512 initial rows per writer and at least 4,096 overall. Reported times include source SQL, replication, Iceberg persistence and slot feedback. RSS is sampled from the CLI process. The SQLite file measurement excludes journal files and the warehouse. Use the same release build, host and data distribution for comparisons.
 
 ### Ingestion benchmark
 
