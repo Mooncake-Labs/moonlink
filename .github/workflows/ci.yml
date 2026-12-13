@@ -608,6 +608,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: |
+          docker exec -u postgres postgres psql -v ON_ERROR_STOP=1 -c "CREATE EXTENSION IF NOT EXISTS pageinspect"
           RUST_BACKTRACE=1 cargo test --package moonlink_connectors --lib --features connector-pg,physical-integration
           RUST_BACKTRACE=1 cargo test --package moonlink_metadata_store --tests --features "test-utils storage-s3"
           RUST_BACKTRACE=1 cargo test --package moonlink_service --lib --features postgres-integration -- --nocapture

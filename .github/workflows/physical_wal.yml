@@ -1,0 +1,32 @@
+name: Physical WAL
+on:
+  push:
+    branches: [feature/physical-replication]
+  pull_request:
+    paths:
+      - 'src/moonlink_connectors/**'
+      - 'src/moonlink/src/storage/mooncake_table/data_batches.rs'
+      - 'scripts/test-physical.sh'
+      - '.github/workflows/physical_wal.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: physical-wal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  physical:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: swatinem/rust-cache@v2
+      - name: Connector unit tests and executable
+        run: cargo test --locked -p moonlink_connectors --lib --bins --features physical-integration -- --skip physical_test::
+      - name: PostgreSQL 14 through 19 with wal_level=replica
+        run: scripts/test-physical.sh
