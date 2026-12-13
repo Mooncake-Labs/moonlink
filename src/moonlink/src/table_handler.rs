@@ -315,6 +315,9 @@ impl TableHandler {
                         Self::process_cdc_table_event(event, &mut table, &mut table_handler_state)
                             .await;
                     }
+                    TableEvent::IngestBarrier(tx) => {
+                        let _ = tx.try_send(());
+                    }
                     TableEvent::ReplicationProgress { lsn } => {
                         if table_handler_state
                             .has_no_unpersisted_commit(table.get_persistence_snapshot_lsn())
@@ -1213,12 +1216,17 @@ impl TableHandler {
                 let result = match xact_id {
                     Some(xact_id) => {
                         let res = table.append_in_stream_batch(row, xact_id);
-                        if table.should_transaction_flush(xact_id) {
+                        if res.is_ok() && table.should_transaction_flush(xact_id) {
                             let event_id = uuid::Uuid::new_v4();
                             if let Err(e) =
                                 table.flush_stream(xact_id, /*lsn=*/ None, event_id)
                             {
-                                error!(error = %e, "failed to flush stream");
+                                Self::enter_errored(
+                                    table_handler_state,
+                                    table,
+                                    format!("failed to flush stream: {e}"),
+                                );
+                                return;
                             }
                         }
                         res
@@ -1227,7 +1235,13 @@ impl TableHandler {
                 };
 
                 if let Err(e) = result {
-                    error!(error = %e, "failed to append row");
+                    // A following Commit must never advance the slot past
+                    // a row that the column store rejected.
+                    Self::enter_errored(
+                        table_handler_state,
+                        table,
+                        format!("failed to append row: {e}"),
+                    );
                 }
             }
             TableEvent::Delete {
@@ -1277,7 +1291,11 @@ impl TableHandler {
             TableEvent::StreamFlush { xact_id, .. } => {
                 let event_id = uuid::Uuid::new_v4();
                 if let Err(e) = table.flush_stream(xact_id, /*lsn=*/ None, event_id) {
-                    error!(error = %e, "failed to flush stream");
+                    Self::enter_errored(
+                        table_handler_state,
+                        table,
+                        format!("failed to flush stream: {e}"),
+                    );
                 }
             }
             _ => {
@@ -1296,6 +1314,9 @@ impl TableHandler {
             .collect::<Vec<_>>();
         for event in buffered_events {
             Self::process_cdc_table_event(event, table, table_handler_state).await;
+            if table_handler_state.is_errored() {
+                break;
+            }
         }
     }
 
@@ -1344,7 +1365,12 @@ impl TableHandler {
                 {
                     let event_id = uuid::Uuid::new_v4();
                     if let Err(e) = table.flush(last_unflushed_commit_lsn, event_id) {
-                        error!(error = %e, "flush non-streaming writes failed in LSN {lsn}");
+                        Self::enter_errored(
+                            table_handler_state,
+                            table,
+                            format!("flush before streamed commit {lsn} failed: {e}"),
+                        );
+                        return;
                     }
                     table_handler_state.last_unflushed_commit_lsn = None;
                 }
@@ -1363,7 +1389,11 @@ impl TableHandler {
                 }
                 let event_id = uuid::Uuid::new_v4();
                 if let Err(e) = table.commit_transaction_stream(xact_id, lsn, event_id) {
-                    error!(error = %e, "stream commit flush failed");
+                    Self::enter_errored(
+                        table_handler_state,
+                        table,
+                        format!("stream commit flush failed: {e}"),
+                    );
                 }
             }
             None => {
@@ -1375,7 +1405,11 @@ impl TableHandler {
                     table_handler_state.last_unflushed_commit_lsn = None;
                     let event_id = uuid::Uuid::new_v4();
                     if let Err(e) = table.flush(lsn, event_id) {
-                        error!(error = %e, "flush failed in commit");
+                        Self::enter_errored(
+                            table_handler_state,
+                            table,
+                            format!("flush failed in commit: {e}"),
+                        );
                     }
                 }
             }

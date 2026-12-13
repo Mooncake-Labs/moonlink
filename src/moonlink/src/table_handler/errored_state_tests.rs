@@ -13,6 +13,35 @@ use tokio::sync::watch;
 
 const REASON: &str = "unit test reason";
 
+#[tokio::test]
+async fn rejected_row_prevents_commit_and_slot_progress() {
+    for xact_id in [None, Some(7)] {
+        let mut env = TestEnvironment::default().await;
+        let mut status = env.table_event_manager.subscribe_table_status();
+        let flush = env.table_event_manager.subscribe_flush_lsn();
+        let mut row = create_row(1, "invalid", 10);
+        row.values.pop();
+        env.send_event(crate::TableEvent::Append {
+            row,
+            lsn: 5,
+            xact_id,
+        })
+        .await;
+        env.send_event(crate::TableEvent::Commit { lsn: 10, xact_id })
+            .await;
+        assert!(wait_errored(&mut status)
+            .await
+            .contains("expected 3 columns, got 2"));
+        let rx = env.table_event_manager.initiate_snapshot(10).await;
+        assert!(
+            TableEventManager::synchronize_force_snapshot_request(rx, 10)
+                .await
+                .is_err()
+        );
+        assert!(*flush.borrow() < 10);
+    }
+}
+
 async fn wait_errored(rx: &mut watch::Receiver<TableStatus>) -> String {
     loop {
         if let TableStatus::Errored(message) = &*rx.borrow() {

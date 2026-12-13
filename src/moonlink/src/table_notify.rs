@@ -133,6 +133,8 @@ pub enum TableEvent {
     ForceRegularDataCompaction,
     /// Force a full table maintenance operation.
     ForceFullMaintenance,
+    /// Notify a backpressured producer once preceding writes leave the queue.
+    IngestBarrier(std::sync::mpsc::SyncSender<()>),
     /// Drop table.
     DropTable,
     /// Put the table into the errored state (requested by any layer, e.g. CDC).
