@@ -82,6 +82,19 @@ pub async fn build_table_components(
     replication_state: &ReplicationState,
     table_components: TableComponents,
 ) -> Result<TableResources> {
+    let (resources, _handler) =
+        build_owned_table(mooncake_table_id, arrow_schema, base_path, table_components).await?;
+    Ok(resources)
+}
+
+/// The standalone physical mirror owns its writer tasks across reconnects.
+/// Service-managed tables instead stay attached until an explicit table drop.
+pub(super) async fn build_owned_table(
+    mooncake_table_id: String,
+    arrow_schema: ArrowSchema,
+    base_path: &str,
+    table_components: TableComponents,
+) -> Result<(TableResources, TableHandler)> {
     // Recreate write-through cache directory.
     let write_cache_path = PathBuf::from(base_path).join(&mooncake_table_id);
     recreate_directory(&write_cache_path).await?;
@@ -180,7 +193,7 @@ pub async fn build_table_components(
         slot_status_tx: None,
         initial_copy_lsn: None,
     };
-    Ok(table_resource)
+    Ok((table_resource, table_handler))
 }
 
 #[cfg(test)]

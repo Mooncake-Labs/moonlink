@@ -160,6 +160,15 @@ impl TableHandler {
         }
     }
 
+    /// Stop this writer without deleting the Iceberg table. Unpersisted
+    /// transactions must be replayed by the owner on recovery.
+    pub fn abort(&self) {
+        self._periodic_event_handle.abort();
+        if let Some(task) = &self._event_handle {
+            task.abort();
+        }
+    }
+
     /// Get the event sender to send events to this handler
     pub fn get_event_sender(&self) -> Sender<TableEvent> {
         self.event_sender.clone()

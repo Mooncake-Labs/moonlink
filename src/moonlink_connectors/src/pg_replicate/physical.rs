@@ -41,6 +41,8 @@ pub enum PhysicalError {
     Postgres(#[from] tokio_postgres::Error),
     #[error("physical replication: {0}")]
     Invalid(&'static str),
+    #[error("checkpoint at {checkpoint} is ahead of the Iceberg snapshot at {iceberg}")]
+    History { checkpoint: PgLsn, iceberg: PgLsn },
     #[error("column {column}: {reason}")]
     Column { column: String, reason: String },
     #[error("invalid WAL at {lsn}: {reason}")]

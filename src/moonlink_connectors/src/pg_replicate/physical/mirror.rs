@@ -11,13 +11,12 @@ use super::{
 use crate::pg_replicate::{
     clients::postgres::ReplicationClient,
     table::TableName,
-    table_init::{build_table_components, TableComponents, TableResources},
+    table_init::{build_owned_table, TableComponents, TableResources},
     util::PostgresTableRow,
 };
 use moonlink::{
     row::{IdentityProp, MoonlinkRow},
-    BaseIcebergSnapshotFetcher, IcebergSnapshotFetcher, ReplicationState, TableEvent,
-    TableEventManager,
+    BaseIcebergSnapshotFetcher, IcebergSnapshotFetcher, TableEvent, TableEventManager,
 };
 use std::{
     collections::HashMap,
@@ -39,8 +38,17 @@ pub struct PhysicalMirror {
     directory: PathBuf,
     _lock: std::fs::File,
     table: TableResources,
+    handler: moonlink::TableHandler,
     durable: u64,
     stopped: bool,
+}
+
+impl Drop for PhysicalMirror {
+    fn drop(&mut self) {
+        // The timer and the event loop each own a sender. Dropping just the
+        // public resources would leave a second writer alive on reconnect.
+        self.handler.abort();
+    }
 }
 
 impl PhysicalMirror {
@@ -188,15 +196,23 @@ impl PhysicalMirror {
         let durable = fetcher.get_flush_lsn().await?.unwrap_or(0);
         let state = match previous {
             Some(state) => {
-                if state.slot != slot
-                    || state.relation != schema.relation()
-                    || state.source != source
-                    || state.destination != target
-                    || state.applied > durable
-                {
-                    return Err(Invalid(
-                        "source, slot or Iceberg history does not match checkpoint",
-                    ));
+                if state.slot != slot {
+                    return Err(Invalid("physical slot changed"));
+                }
+                if state.relation != schema.relation() {
+                    return Err(Invalid("source relation changed"));
+                }
+                if state.source != source {
+                    return Err(Invalid("source schema changed"));
+                }
+                if state.destination != target {
+                    return Err(Invalid("Iceberg destination changed"));
+                }
+                if state.applied > durable {
+                    return Err(super::PhysicalError::History {
+                        checkpoint: state.applied.into(),
+                        iceberg: durable.into(),
+                    });
                 }
                 state
             }
@@ -228,15 +244,12 @@ impl PhysicalMirror {
         let settings = &mut components.moonlink_table_config.mooncake_table_config;
         settings.append_only = false;
         settings.row_identity = IdentityProp::FullRow;
-        let table = build_table_components(
+        let (table, handler) = build_owned_table(
             "physical-writer".into(),
             schema.arrow.clone(),
-            name.to_string(),
-            schema.table.src_table_id,
             directory
                 .to_str()
                 .ok_or(Invalid("invalid work directory"))?,
-            &ReplicationState::new(),
             components,
         )
         .await?;
@@ -247,6 +260,7 @@ impl PhysicalMirror {
             state,
             directory: directory.to_owned(),
             _lock: writer_lock,
+            handler,
             table,
             durable,
             stopped: false,
@@ -381,8 +395,7 @@ impl PhysicalMirror {
         self.stopped = true;
         let lsn = self.state.applied;
         if lsn > self.durable {
-            let rx = self.table.table_event_manager.initiate_snapshot(lsn).await;
-            TableEventManager::synchronize_force_snapshot_request(rx, lsn).await?;
+            persist(&mut self.table.table_event_manager, lsn).await?;
             self.durable = lsn;
         }
         if self.reorder.is_empty() && lsn >= self.durable {
@@ -474,4 +487,62 @@ fn reconstruct(
     }
     state.toast.purge(retired);
     Ok(changes)
+}
+
+async fn persist(manager: &mut TableEventManager, lsn: u64) -> Result<()> {
+    // The normal force-snapshot answer can include replication progress
+    // observed while the table was idle. It can even be cached from a request
+    // preceding our writes. Physical mirrors never send ReplicationProgress,
+    // so only a completed Iceberg snapshot advances this flush receiver.
+    let mut flush = manager.subscribe_flush_lsn();
+    let mut result = manager.initiate_snapshot(lsn).await;
+    while *flush.borrow_and_update() < lsn {
+        tokio::select! {
+            changed = flush.changed() => {
+                changed.map_err(|_| Invalid("Iceberg flush channel closed"))?;
+            }
+            changed = result.changed() => {
+                changed.map_err(|_| Invalid("Iceberg snapshot channel closed"))?;
+                if let Some(Err(err)) = &*result.borrow_and_update() {
+                    return Err(err.clone().into());
+                }
+            }
+        }
+    }
+    manager.check_healthy()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moonlink::event_sync::create_table_event_syncer;
+
+    #[tokio::test]
+    async fn physical_snapshot_waits_for_actual_iceberg_flush() {
+        let (signals, rx) = create_table_event_syncer();
+        let (tx, mut events) = tokio::sync::mpsc::channel(4);
+        let mut manager = TableEventManager::new(tx, rx);
+        // A periodic force request observed replication progress while a
+        // recovered table was idle. Its answer is cached before our write.
+        signals.flush_lsn_tx.send_replace(41);
+        signals
+            .force_snapshot_completion_tx
+            .send_replace(Some(Ok(42)));
+        let mut waiting = std::pin::pin!(persist(&mut manager, 42));
+        assert!(
+            futures::poll!(&mut waiting).is_pending(),
+            "checkpoint escaped before Iceberg persisted commit 42"
+        );
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            TableEvent::ForceSnapshot { lsn: Some(42) }
+        ));
+        signals
+            .force_snapshot_completion_tx
+            .send_replace(Some(Ok(42)));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        signals.flush_lsn_tx.send_replace(42);
+        waiting.await.unwrap();
+    }
 }

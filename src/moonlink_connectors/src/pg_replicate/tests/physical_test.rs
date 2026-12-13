@@ -445,7 +445,11 @@ async fn physical_iceberg_commit_order_and_recovery() {
     assert!(fast > seed);
     // Iceberg advances but the WAL needed for the earlier open XID is retained.
     assert_eq!(mirror.checkpoint().await.unwrap().lsn, seed);
+    let writer = mirror.resources().event_sender.clone();
     drop(mirror);
+    timeout(Duration::from_secs(5), writer.closed())
+        .await
+        .expect("previous writer still running");
     let mut mirror = open_mirror(&name, dir.path()).await;
     assert_eq!(mirror.durable_lsn(), fast);
     let edited = "long common prefix xyz and a long common suffix".to_owned();
