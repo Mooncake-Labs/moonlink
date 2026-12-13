@@ -1,12 +1,16 @@
 //! A single-table physical mirror feeding Moonlink's normal Iceberg writer.
 //! The source slot must be persistent and reserved before opening the mirror.
 mod state;
-use self::state::State;
+mod worker;
+use self::{
+    state::{Checkpoint, Store},
+    worker::Worker,
+};
 use super::{
     heap::{self, RawChange, Tid},
-    CommittedTransaction, HeapSchema,
+    HeapSchema,
     PhysicalError::Invalid,
-    PhysicalStream, Relation, ReorderBuffer, Result, WalPosition,
+    PhysicalStream, Relation, Result, WalPosition,
 };
 use crate::pg_replicate::{
     clients::postgres::ReplicationClient,
@@ -18,25 +22,14 @@ use moonlink::{
     row::{IdentityProp, MoonlinkRow},
     BaseIcebergSnapshotFetcher, IcebergSnapshotFetcher, TableEvent, TableEventManager,
 };
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio_postgres::types::PgLsn;
-
-enum Change {
-    Insert(MoonlinkRow),
-    Delete(MoonlinkRow),
-}
 
 pub struct PhysicalMirror {
     stream: PhysicalStream,
-    schema: HeapSchema,
-    reorder: ReorderBuffer,
-    state: State,
-    directory: PathBuf,
-    _lock: std::fs::File,
+    worker: Option<Worker>,
+    applied: u64,
+    restart: WalPosition,
     table: TableResources,
     handler: moonlink::TableHandler,
     durable: u64,
@@ -59,7 +52,7 @@ impl PhysicalMirror {
             AccessorConfig, IcebergCatalogConfig, IcebergTableConfig, MooncakeTableConfig,
             MoonlinkTableConfig, ObjectStorageCache, ObjectStorageCacheConfig, StorageConfig,
         };
-        use std::sync::Arc;
+
         for id in [&name.schema, &name.name] {
             if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(Invalid(
@@ -127,64 +120,65 @@ impl PhysicalMirror {
             let _ = connection.await;
         });
         let client = &client.postgres_client;
+        let directory_path = directory;
+        let directory = directory.to_owned();
+        let (mut store, previous) =
+            tokio::task::spawn_blocking(move || Store::open(&directory)).await??;
         let quoted = name.as_quoted_identifier();
-        std::fs::create_dir_all(directory)?;
-        let writer_lock = std::fs::File::create(directory.join("writer.lock"))?;
-        writer_lock
-            .try_lock()
-            .map_err(|_| Invalid("physical mirror directory already in use"))?;
-        let previous = State::load(directory)?;
-        // SHARE waits for earlier writers (including prepared writers). Keep
-        // it until the seed and its WAL boundary are fixed. Recovery only
-        // needs to exclude DDL during schema validation.
-        let lock = if previous.is_none() {
-            "SHARE"
-        } else {
-            "ACCESS SHARE"
-        };
+        // A short SHARE lock fences earlier writers, including prepared
+        // transactions. A second connection takes a repeatable-read snapshot
+        // and ACCESS SHARE under that fence. Release writers before the scan.
+        let mut fence = None;
+        if previous.is_none() {
+            let (guard, connection) = ReplicationClient::connect(uri, false).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            guard
+                .postgres_client
+                .batch_execute(&format!(
+                    "BEGIN; SET LOCAL lock_timeout='5s'; LOCK TABLE ONLY {quoted} IN SHARE MODE"
+                ))
+                .await?;
+            fence = Some(guard);
+        }
         client
             .batch_execute(&format!(
-                "BEGIN; SET LOCAL row_security = off; LOCK TABLE ONLY {quoted} IN {lock} MODE"
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL lock_timeout='5s';
+             SET LOCAL row_security=off; SET LOCAL search_path=pg_catalog;
+             LOCK TABLE ONLY {quoted} IN ACCESS SHARE MODE"
             ))
             .await?;
         let row = client.query_opt(
             "SELECT restart_lsn, (pg_control_system()).system_identifier::text,
-                    (pg_control_checkpoint()).timeline_id, pg_current_wal_insert_lsn()
+                    (pg_control_checkpoint()).timeline_id, pg_current_wal_insert_lsn(),
+                    pg_current_snapshot()::text, current_setting('server_version_num')::int / 10000
              FROM pg_catalog.pg_replication_slots
-             WHERE slot_name=$1 AND slot_type='physical' AND NOT temporary AND restart_lsn IS NOT NULL",
-            &[&slot]).await?.ok_or(Invalid("expected a reserved persistent physical slot"))?;
-        let position = if let Some(state) = &previous {
-            state.position
-        } else {
-            let lsn: PgLsn = row.get(3);
-            // Include locally committed asynchronous writes in the seed, and
-            // start at a record boundary even if the flush point is mid-page.
-            tokio::time::timeout(Duration::from_secs(15), async {
-                while !client
-                    .query_one("SELECT pg_current_wal_flush_lsn() >= $1", &[&lsn])
-                    .await?
-                    .get::<_, bool>(0)
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                Ok::<_, tokio_postgres::Error>(())
-            })
-            .await
-            .map_err(|_| Invalid("timed out waiting for bootstrap WAL"))??;
-            WalPosition {
-                system_id: row
-                    .get::<_, &str>(1)
-                    .parse()
-                    .map_err(|_| Invalid("invalid system ID"))?,
-                timeline: row.get::<_, i32>(2) as u32,
-                lsn: lsn.into(),
-            }
+             WHERE slot_name=$1 AND slot_type='physical' AND NOT temporary AND restart_lsn IS NOT NULL AND NOT active",
+            &[&slot]).await?.ok_or(Invalid("expected an inactive reserved persistent physical slot"))?;
+        if let Some(guard) = fence {
+            guard.postgres_client.batch_execute("COMMIT").await?;
+        }
+        let major = row.get::<_, i32>(5) as u32;
+        let head = WalPosition {
+            system_id: row
+                .get::<_, &str>(1)
+                .parse()
+                .map_err(|_| Invalid("invalid system ID"))?,
+            timeline: row.get::<_, i32>(2) as u32,
+            lsn: row.get::<_, PgLsn>(3).into(),
         };
+        let position = previous.as_ref().map_or(head, |c| c.position);
+        if position.system_id != head.system_id || position.timeline != head.timeline {
+            return Err(Invalid("source cluster or timeline changed"));
+        }
+        if position.lsn > head.lsn {
+            return Err(Invalid("checkpoint ahead of source WAL"));
+        }
         if u64::from(row.get::<_, PgLsn>(0)) > position.lsn {
             return Err(Invalid("physical slot advanced beyond local state"));
         }
-        let stream = PhysicalStream::resume(uri, slot, position).await?;
-        let schema = stream.heap_schema(&name).await?;
+        let schema = HeapSchema::load(uri, head.system_id, &name).await?;
         let config = &components.moonlink_table_config.iceberg_table_config;
         let target = (
             config.metadata_accessor_config.get_warehouse_uri(),
@@ -194,8 +188,11 @@ impl PhysicalMirror {
         let source = format!("{:?} {:?}", schema.table, schema.toast);
         let fetcher = IcebergSnapshotFetcher::new(config.clone()).await?;
         let durable = fetcher.get_flush_lsn().await?.unwrap_or(0);
-        let state = match previous {
-            Some(state) => {
+        let checkpoint = match previous {
+            Some(mut state) => {
+                if state.applied > position.lsn || durable > head.lsn {
+                    return Err(Invalid("invalid Iceberg or checkpoint WAL boundary"));
+                }
                 if state.slot != slot {
                     return Err(Invalid("physical slot changed"));
                 }
@@ -208,11 +205,18 @@ impl PhysicalMirror {
                 if state.destination != target {
                     return Err(Invalid("Iceberg destination changed"));
                 }
+                if state.major != 0 && state.major != major {
+                    return Err(Invalid("PostgreSQL major version changed"));
+                }
                 if state.applied > durable {
                     return Err(super::PhysicalError::History {
                         checkpoint: state.applied.into(),
                         iceberg: durable.into(),
                     });
+                }
+                if state.major == 0 {
+                    state.major = major;
+                    store.save(&state)?;
                 }
                 state
             }
@@ -222,91 +226,112 @@ impl PhysicalMirror {
                         "refusing to bootstrap over an existing Iceberg table",
                     ));
                 }
-                let mut state = State {
+                store.seed(client, &quoted, &schema).await?;
+                let seed_pending =
+                    store
+                        .db
+                        .query_row("SELECT EXISTS (SELECT 1 FROM heap)", [], |r| r.get(0))?;
+                let state = Checkpoint {
                     position,
                     applied: 0,
                     relation: schema.relation(),
                     source,
                     destination: target,
-                    slot: slot.to_string(),
-                    toast: heap::Toast::default(),
-                    rows: HashMap::new(),
+                    slot: slot.to_owned(),
+                    major,
+                    seed_pending,
                 };
-                state.seed(client, &quoted, &schema).await?;
-                for tuple in state.rows.values() {
-                    schema.tuple_with_toast(tuple, Some(&state.toast))?;
-                }
-                state.save(directory)?;
+                store.save(&state)?;
                 state
             }
         };
         client.batch_execute("COMMIT").await?;
+        // An asynchronous commit can be visible before the primary has flushed
+        // the last bytes of the WAL record. Resume only at a complete boundary.
+        let lsn = PgLsn::from(position.lsn);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !client
+                .query_one("SELECT pg_current_wal_flush_lsn() >= $1", &[&lsn])
+                .await?
+                .get::<_, bool>(0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, tokio_postgres::Error>(())
+        })
+        .await
+        .map_err(|_| Invalid("timed out waiting for bootstrap WAL"))??;
+        let stream = PhysicalStream::resume(uri, slot, position).await?;
+        if stream.major != major {
+            return Err(Invalid("inconsistent source WAL version"));
+        }
         let settings = &mut components.moonlink_table_config.mooncake_table_config;
         settings.append_only = false;
         settings.row_identity = IdentityProp::FullRow;
         let (table, handler) = build_owned_table(
             "physical-writer".into(),
             schema.arrow.clone(),
-            directory
+            directory_path
                 .to_str()
                 .ok_or(Invalid("invalid work directory"))?,
             components,
         )
         .await?;
+        let seed = checkpoint.seed_pending;
+        let applied = checkpoint.applied;
+        let worker = Worker {
+            store,
+            schema,
+            checkpoint,
+            sender: table.event_sender.clone(),
+            commits: table.commit_state.as_ref().unwrap().clone(),
+            replication: table.replication_state.clone(),
+            replay_through: durable,
+            queued_bytes: 0,
+        };
         let mut mirror = Self {
             stream,
-            schema,
-            reorder: ReorderBuffer::new(256 << 20),
-            state,
-            directory: directory.to_owned(),
-            _lock: writer_lock,
-            handler,
+            worker: Some(worker),
             table,
+            handler,
             durable,
+            applied,
+            restart: position,
             stopped: false,
         };
-        if mirror.state.applied == 0 && !mirror.state.rows.is_empty() {
-            if durable == 0 {
-                for tuple in mirror.state.rows.values() {
-                    let row = PostgresTableRow(
-                        mirror
-                            .schema
-                            .tuple_with_toast(tuple, Some(&mirror.state.toast))?,
-                    )
-                    .into();
-                    mirror
-                        .send(TableEvent::Append {
-                            row,
-                            lsn: position.lsn,
-                            xact_id: None,
-                        })
-                        .await?;
-                }
-                mirror.commit(position.lsn).await?;
-            }
-            mirror.state.applied = position.lsn;
+        if seed {
+            mirror.work(Worker::bootstrap).await?;
             mirror.checkpoint().await?;
         }
         Ok(mirror)
     }
 
-    async fn send(&self, event: TableEvent) -> Result<()> {
-        self.table
-            .event_sender
-            .send(event)
-            .await
-            .map_err(|_| Invalid("Iceberg writer stopped"))
+    // Disk, CPU and blocking channel sends stay off the Tokio reactor. Keep
+    // reporting the previous safe LSN while a large commit is reconstructed.
+    async fn work<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(&mut Worker) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let mut worker = self
+            .worker
+            .take()
+            .ok_or(Invalid("physical state worker stopped"))?;
+        let task = tokio::task::spawn_blocking(move || {
+            let result = job(&mut worker);
+            (worker, result)
+        });
+        let (worker, result) = self.stream.with_heartbeat(task).await??;
+        self.applied = worker.checkpoint.applied;
+        self.worker = Some(worker);
+        result
     }
 
-    async fn commit(&self, lsn: u64) -> Result<()> {
-        self.send(TableEvent::Commit { lsn, xact_id: None }).await?;
-        self.table.commit_state.as_ref().unwrap().mark(lsn);
-        self.table.replication_state.mark(lsn);
-        Ok(())
+    pub fn restart_position(&self) -> WalPosition {
+        self.restart
     }
 
-    /// Process one WAL record. Returns a commit end LSN only for a transaction
-    /// delivered to this table. After cancellation or failure reopen the mirror.
+    /// Process a single record for callers controlling the checkpoint cadence.
+    /// Discard the mirror after cancellation or any error.
     pub async fn step(&mut self) -> Result<Option<u64>> {
         if self.stopped {
             return Err(Invalid("reopen the physical mirror"));
@@ -314,16 +339,23 @@ impl PhysicalMirror {
         self.stopped = true;
         self.table.table_event_manager.check_healthy()?;
         let record = self.stream.next_record().await?;
-        self.process(record).await
+        let result = self.work(move |w| w.process(vec![record])).await?;
+        self.stopped = false;
+        Ok(result)
     }
 
-    /// Checkpoint on a timer, even for quiet tables. Never interrupt delivery
-    /// of a transaction when stopping or when the snapshot timer fires.
+    /// Checkpoint open transactions too. They can span many snapshots and
+    /// no longer pin the physical replication slot.
     pub async fn run_until(mut self, stop: impl std::future::Future<Output = ()>) -> Result<u64> {
         if self.stopped {
             return Err(Invalid("reopen the physical mirror"));
         }
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        // Report the already durable resume boundary even on an idle primary.
+        // A previous process may have died just before sending this feedback.
+        if self.stream.position() == self.restart {
+            self.stream.acknowledge().await?;
+        }
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(stop);
         loop {
@@ -334,159 +366,56 @@ impl PhysicalMirror {
                 }
                 _ = tick.tick() => {
                     self.table.table_event_manager.check_healthy()?;
-                    if self.state.applied > self.durable ||
-                       (self.reorder.is_empty() && self.stream.position().lsn.saturating_sub(self.state.position.lsn) >= 16 << 20) {
+                    if self.stream.position() != self.restart {
                         self.checkpoint().await?;
                     }
                 }
-                record = self.stream.next_record() => { self.process(record?).await?; }
+                batch = self.stream.next_batch() => {
+                    let records = batch?;
+                    self.work(move |w| w.process(records)).await?;
+                }
             }
         }
     }
 
-    async fn process(&mut self, record: super::WalRecord) -> Result<Option<u64>> {
-        let result = if let Some(tx) = self.reorder.push(&self.schema, record)? {
-            self.apply(tx).await?
-        } else {
-            None
-        };
-        self.stopped = false;
-        Ok(result)
-    }
-
-    async fn apply(&mut self, tx: CommittedTransaction) -> Result<Option<u64>> {
-        // Validate the complete transaction before sending the first table
-        // event. A failure discards the in-memory TID index on reconnect.
-        let changes = reconstruct(&self.schema, &mut self.state, &tx)?;
-        if changes.is_empty() {
-            return Ok(None);
-        }
-        self.state.applied = tx.end_lsn;
-        if tx.end_lsn <= self.durable {
-            return Ok(None);
-        }
-        let lsn = tx.commit_lsn;
-        for change in changes {
-            self.send(match change {
-                Change::Insert(row) => TableEvent::Append {
-                    row,
-                    lsn,
-                    xact_id: None,
-                },
-                Change::Delete(row) => TableEvent::Delete {
-                    row,
-                    lsn,
-                    xact_id: None,
-                    delete_if_exists: false,
-                },
-            })
-            .await?;
-        }
-        self.commit(tx.end_lsn).await?;
-        Ok(Some(tx.end_lsn))
-    }
-
-    /// Force a durable Iceberg snapshot. An open transaction pins the earlier
-    /// restart point. Its records must remain replayable after a crash.
+    /// Persist Iceberg first, then atomically commit tuples, pending WAL and
+    /// the decoder position. A crash at any point replays from the older state.
     pub async fn checkpoint(&mut self) -> Result<WalPosition> {
+        let start = std::time::Instant::now();
         if self.stopped {
             return Err(Invalid("reopen the physical mirror"));
         }
         self.stopped = true;
-        let lsn = self.state.applied;
-        if lsn > self.durable {
-            persist(&mut self.table.table_event_manager, lsn).await?;
-            self.durable = lsn;
+        self.table.table_event_manager.check_healthy()?;
+        if self.applied > self.durable {
+            let request = persist(&mut self.table.table_event_manager, self.applied);
+            let flush = tokio::time::timeout(Duration::from_secs(300), request);
+            self.stream
+                .with_heartbeat(flush)
+                .await?
+                .map_err(|_| Invalid("Iceberg flush timed out"))??;
+            self.durable = self.applied;
         }
-        if self.reorder.is_empty() && lsn >= self.durable {
-            self.state.position = self.stream.position();
-            self.state.save(&self.directory)?;
-            self.stream.acknowledge().await?;
-        }
+        let pos = self.stream.position();
+        self.work(move |worker| {
+            if worker.checkpoint.position != pos {
+                return Err(Invalid("incomplete WAL batch"));
+            }
+            worker.store.save(&worker.checkpoint)
+        })
+        .await?;
+        self.stream.acknowledge().await?;
+        tracing::info!(
+            target: "moonlink_physical",
+            restart_lsn = %PgLsn::from(pos.lsn),
+            iceberg_lsn = %PgLsn::from(self.durable),
+            elapsed_ms = start.elapsed().as_millis(),
+            "physical checkpoint persisted"
+        );
+        self.restart = pos;
         self.stopped = false;
-        Ok(self.state.position)
+        Ok(pos)
     }
-}
-
-fn reconstruct(
-    schema: &HeapSchema,
-    state: &mut State,
-    tx: &CommittedTransaction,
-) -> Result<Vec<Change>> {
-    let mut retired = Vec::new();
-    for record in tx.records.iter().filter(|r| schema.is_toast(r)) {
-        let change = schema
-            .raw_change(record)?
-            .ok_or(Invalid("missing queued TOAST change"))?;
-        state.toast.collect(change, &mut retired)?;
-    }
-    let rows = &mut state.rows;
-    let mut changes = Vec::new();
-    let mut speculative = HashMap::new();
-    let decode = |tuple: &[u8]| -> Result<MoonlinkRow> {
-        Ok(PostgresTableRow(schema.tuple_with_toast(tuple, Some(&state.toast))?).into())
-    };
-    let insert = |rows: &mut HashMap<Tid, Vec<u8>>,
-                  changes: &mut Vec<Change>,
-                  tid: Tid,
-                  tuple: Vec<u8>|
-     -> Result<()> {
-        if tid.1 == 0 || rows.contains_key(&tid) {
-            return Err(Invalid("unexpected live heap TID"));
-        }
-        changes.push(Change::Insert(decode(&tuple)?));
-        rows.insert(tid, tuple);
-        Ok(())
-    };
-    for record in tx.records.iter().filter(|r| !schema.is_toast(r)) {
-        match schema
-            .raw_change(record)?
-            .ok_or(Invalid("missing queued heap change"))?
-        {
-            RawChange::Insert(tid, tuple, false) => {
-                insert(rows, &mut changes, tid, tuple.to_vec())?
-            }
-            RawChange::Insert(tid, tuple, true) => {
-                if speculative.insert(tid, tuple).is_some() {
-                    return Err(Invalid("duplicate speculative insert"));
-                }
-            }
-            RawChange::MultiInsert(tuples) => {
-                for (tid, tuple) in tuples {
-                    insert(rows, &mut changes, tid, tuple.to_vec())?;
-                }
-            }
-            RawChange::Confirm(tid) => {
-                let tuple = speculative
-                    .remove(&tid)
-                    .ok_or(Invalid("missing speculative insert"))?;
-                insert(rows, &mut changes, tid, tuple.to_vec())?;
-            }
-            RawChange::Cancel(tid) => {
-                speculative
-                    .remove(&tid)
-                    .ok_or(Invalid("missing speculative insert"))?;
-            }
-            RawChange::Update { from, to, new, .. } => {
-                let old = rows
-                    .remove(&from)
-                    .ok_or(Invalid("missing update predecessor"))?;
-                changes.push(Change::Delete(decode(&old)?));
-                insert(rows, &mut changes, to, new.restore(&old)?)?;
-            }
-            RawChange::Delete(tid, _) => {
-                let old = rows
-                    .remove(&tid)
-                    .ok_or(Invalid("missing delete predecessor"))?;
-                changes.push(Change::Delete(decode(&old)?));
-            }
-        }
-    }
-    if !speculative.is_empty() {
-        return Err(Invalid("unresolved speculative insert"));
-    }
-    state.toast.purge(retired);
-    Ok(changes)
 }
 
 async fn persist(manager: &mut TableEventManager, lsn: u64) -> Result<()> {

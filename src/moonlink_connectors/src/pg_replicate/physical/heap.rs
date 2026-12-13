@@ -61,7 +61,13 @@ impl PhysicalStream {
     /// Read the current layout once over a separate SQL connection to the same database.
     /// The caller must exclude concurrent DDL and use the matching schema for replay.
     pub async fn heap_schema(&self, table: &TableName) -> Result<HeapSchema> {
-        let (mut catalog, connection) = ReplicationClient::connect(&self.uri, false).await?;
+        HeapSchema::load(&self.uri, self.position.system_id, table).await
+    }
+}
+
+impl HeapSchema {
+    pub(super) async fn load(uri: &str, system_id: u64, table: &TableName) -> Result<Self> {
+        let (mut catalog, connection) = ReplicationClient::connect(uri, false).await?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
@@ -85,7 +91,7 @@ impl PhysicalStream {
             )
             .await?
             .ok_or(Invalid("expected a permanent heap table"))?;
-        if row.get::<_, &str>(5) != self.position.system_id.to_string()
+        if row.get::<_, &str>(5) != system_id.to_string()
             || row.get::<_, &str>(6) != "8192"
             || row.get::<_, &str>(7) != "UTF8"
         {
@@ -171,10 +177,14 @@ impl HeapSchema {
 
     /// Decode a single record, without access to earlier row versions.
     pub fn decode(&self, record: &WalRecord) -> Result<Option<HeapChange>> {
-        if self.is_toast(record) {
+        if !self.matches(record) || self.is_toast(record) {
             return Ok(None);
         }
-        let Some(change) = self.raw_change(record)? else {
+        let mut record = std::borrow::Cow::Borrowed(record);
+        if record.blocks[0].compressed.is_some() {
+            inflate_image(record.to_mut())?;
+        }
+        let Some(change) = self.raw_change(&record)? else {
             return Ok(None);
         };
         Ok(Some(match change {
@@ -316,6 +326,36 @@ fn word(bytes: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_le_bytes([b[0], b[1]]))
 }
 
+// Only a selected heap's first block can supply a missing new tuple. Leave
+// unrelated WAL and the caller's original on-wire bytes untouched.
+pub(super) fn inflate_image(record: &mut WalRecord) -> Result<()> {
+    let block = record
+        .blocks
+        .first_mut()
+        .ok_or(Invalid("missing heap block"))?;
+    if !block.data.is_empty() {
+        return Ok(());
+    }
+    let Some((method, offset, hole)) = block.compressed.take() else {
+        return Ok(());
+    };
+    let size = 8192 - hole;
+    let image = match method {
+        2 | 4 => toast::pglz(&block.image, size)?,
+        8 => lz4_flex::block::decompress(&block.image, size)
+            .map_err(|_| Invalid("invalid LZ4 image"))?,
+        16 => zstd::bulk::decompress(&block.image, size)
+            .map_err(|_| Invalid("invalid Zstandard image"))?,
+        _ => return Err(Invalid("unknown WAL image compression")),
+    };
+    if image.len() != size {
+        return Err(Invalid("wrong decompressed page length"));
+    }
+    block.image = image.into();
+    block.image_hole = Some(offset);
+    Ok(())
+}
+
 // ItemIdData contains a 15-bit offset, 2 flags and a 15-bit length. Heap
 // tuples lie after the page hole. The last five bytes of the fixed header
 // have the same format as xl_heap_header in an ordinary WAL tuple.
@@ -348,6 +388,10 @@ pub(super) fn image_tuple(page: &[u8], hole: Option<usize>, offset: u16) -> Resu
 }
 
 pub(super) type Tid = (u32, u16);
+
+pub(super) fn tid_key((block, offset): Tid) -> i64 {
+    (i64::from(block) << 16) | i64::from(offset)
+}
 
 pub(super) enum RawChange<'a> {
     Insert(Tid, &'a [u8], bool),

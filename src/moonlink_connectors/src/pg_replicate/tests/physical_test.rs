@@ -7,11 +7,9 @@ use crate::pg_replicate::{
     physical::{HeapChange, HeapSchema, PhysicalMirror, PhysicalStream, WalRecord},
     table::TableName,
 };
-use arrow_array::{Int32Array, StringArray};
 use futures::{SinkExt, StreamExt};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serial_test::serial;
-use std::{collections::HashSet, fs::File, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::time::timeout;
 use tokio_postgres::types::PgLsn;
 
@@ -306,6 +304,40 @@ async fn physical_heap_operations() {
         panic!("expected insert")
     };
     assert_eq!(row.values, vec![Cell::I32(9), Cell::Null]);
+    // PG14 uses a boolean. On newer builds exercise each compiled-in codec.
+    let codecs: Option<Vec<String>> = client
+        .query_one(
+            "SELECT enumvals FROM pg_settings WHERE name='wal_compression'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for codec in codecs.unwrap_or_else(|| vec!["on".to_owned()]) {
+        if !matches!(codec.as_str(), "on" | "pglz" | "lz4" | "zstd") {
+            continue;
+        }
+        client
+            .batch_execute(&format!(
+                "SET wal_compression='{codec}'; CHECKPOINT;
+            INSERT INTO {name} VALUES (11,repeat('abc',300))"
+            ))
+            .await
+            .unwrap();
+        let record = read_heap(&mut live, schema.relation().relfilenode).await;
+        assert!(!record.blocks[0].image.is_empty());
+        assert!(
+            record.blocks[0].image_hole.is_none(),
+            "expected {codec} page image"
+        );
+        let Some(HeapChange::Insert(row)) = schema.decode(&record).unwrap() else {
+            panic!("expected {codec} insert")
+        };
+        assert_eq!(
+            row.values,
+            vec![Cell::I32(11), Cell::String("abc".repeat(300))]
+        );
+    }
     client.batch_execute(&format!("ALTER TABLE {name} ALTER COLUMN txt SET STORAGE EXTERNAL; INSERT INTO {name} VALUES (10, repeat('a',10000))")).await.unwrap();
     let record = read_heap(&mut live, schema.relation().relfilenode).await;
     assert!(schema
@@ -350,56 +382,12 @@ async fn next_commit(mirror: &mut PhysicalMirror) -> u64 {
     .expect("missing committed transaction")
 }
 
-// Read the *reopened* table's Parquet files, applying position deletes and
-// the Iceberg deletion vectors. No rows come from the physical TID index.
+#[path = "../../../tests/common/mod.rs"]
+mod common;
+
 async fn persisted_rows(mirror: &PhysicalMirror) -> Vec<(i32, String)> {
-    let read = mirror
-        .resources()
-        .read_state_manager
-        .try_read(Some(mirror.durable_lsn()))
-        .await
-        .unwrap();
-    let (paths, puffins, vectors, positions) = moonlink::decode_read_state_for_testing(&read);
-    let mut deleted: HashSet<_> = positions
-        .iter()
-        .map(|d| (d.data_file_number, d.data_file_row_number))
-        .collect();
-    for vector in vectors {
-        let bytes = std::fs::read(&puffins[vector.puffin_file_number as usize]).unwrap();
-        let start = vector.offset as usize;
-        let blob = &bytes[start..start + vector.size as usize];
-        assert_eq!(&blob[4..8], &[0xd1, 0xd3, 0x39, 0x64]);
-        for pos in roaring::RoaringTreemap::deserialize_from(&blob[8..blob.len() - 4]).unwrap() {
-            deleted.insert((vector.data_file_number, pos as u32));
-        }
-    }
     let mut rows = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        let mut index = 0;
-        for batch in ParquetRecordBatchReaderBuilder::try_new(File::open(path).unwrap())
-            .unwrap()
-            .build()
-            .unwrap()
-        {
-            let batch = batch.unwrap();
-            let ids = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            let values = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            for j in 0..batch.num_rows() {
-                if !deleted.contains(&(i as u32, index)) {
-                    rows.push((ids.value(j), values.value(j).to_owned()));
-                }
-                index += 1;
-            }
-        }
-    }
+    common::visit_rows(mirror, |id, value| rows.push((id, value.to_owned()))).await;
     rows.sort();
     rows
 }
@@ -443,8 +431,8 @@ async fn physical_iceberg_commit_order_and_recovery() {
 
     let fast = next_commit(&mut mirror).await;
     assert!(fast > seed);
-    // Iceberg advances but the WAL needed for the earlier open XID is retained.
-    assert_eq!(mirror.checkpoint().await.unwrap().lsn, seed);
+    // Open-XID records must survive in the checkpoint after the slot advances.
+    assert_eq!(mirror.checkpoint().await.unwrap().lsn, fast);
     let writer = mirror.resources().event_sender.clone();
     drop(mirror);
     timeout(Duration::from_secs(5), writer.closed())
@@ -503,6 +491,66 @@ async fn physical_iceberg_commit_order_and_recovery() {
         "{error}"
     );
     assert!(mirror.checkpoint().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn physical_replay_between_iceberg_flush_and_state_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_gap_{}", uuid::Uuid::new_v4().simple());
+    resources.add_table(&name);
+    resources.add_slot(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(id int PRIMARY KEY, v text);
+         SELECT pg_create_physical_replication_slot('{name}',true)"
+        ))
+        .await
+        .unwrap();
+    let mut mirror = open_mirror(&name, dir.path()).await;
+    let initial = mirror.restart_position();
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {name} VALUES (1,'before'), (2,'unchanged')"
+        ))
+        .await
+        .unwrap();
+    let first = next_commit(&mut mirror).await;
+    // Stop precisely after Iceberg publication and before the local state
+    // transaction can commit or the physical slot can be advanced.
+    let mut flushed = mirror.resources().table_event_manager.subscribe_flush_lsn();
+    mirror
+        .resources()
+        .event_sender
+        .send(moonlink::TableEvent::ForceSnapshot { lsn: Some(first) })
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(15),
+        flushed.wait_for(|lsn| *lsn >= first),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    drop(mirror);
+    client
+        .batch_execute(&format!("UPDATE {name} SET v='after' WHERE id=1"))
+        .await
+        .unwrap();
+    let mut mirror = open_mirror(&name, dir.path()).await;
+    assert_eq!(mirror.restart_position(), initial);
+    assert_eq!(mirror.durable_lsn(), first);
+    let update = next_commit(&mut mirror).await;
+    assert!(update > first);
+    mirror.checkpoint().await.unwrap();
+    drop(mirror);
+    let mirror = open_mirror(&name, dir.path()).await;
+    assert_eq!(
+        persisted_rows(&mirror).await,
+        vec![(1, "after".into()), (2, "unchanged".into())]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -689,6 +737,7 @@ async fn physical_iceberg_atomic_failure_and_restart() {
     client
         .batch_execute(&format!(
             "BEGIN;
+        INSERT INTO {name} SELECT i,repeat('x',10000),NULL FROM generate_series(10,300) i;
         INSERT INTO {name} VALUES(3,'first',NULL);
         INSERT INTO {name} VALUES(4,'unsupported',ARRAY[[1],[2]]); COMMIT"
         ))

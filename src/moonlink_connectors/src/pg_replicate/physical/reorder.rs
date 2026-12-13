@@ -53,24 +53,7 @@ impl ReorderBuffer {
             self.pending.entry(record.xid).or_default().push(record);
             return Ok(None);
         }
-        // ACCESS EXCLUSIVE locks are WAL-logged for hot standby. A heap
-        // rewrite or column change invalidates this catalog snapshot. Stop
-        // conservatively even if the DDL subsequently aborts.
-        if record.rmid == 8 && record.info & 0xf0 == 0 {
-            let mut data = &record.main_data[..];
-            for mut lock in array(&mut data, 12)?.chunks_exact(12) {
-                let _xid = lock.get_u32_le();
-                if lock.get_u32_le() == schema.relation().database
-                    && lock.get_u32_le() == schema.table.src_table_id
-                {
-                    return Err(Invalid("exclusive source lock invalidates physical schema"));
-                }
-            }
-        }
-        if record.rmid != 1 {
-            return Ok(None);
-        }
-        let Some(outcome) = completion(&record, schema.relation())? else {
+        let Some(outcome) = finish(&record, schema)? else {
             return Ok(None);
         };
         let mut records = Vec::new();
@@ -105,10 +88,34 @@ impl ReorderBuffer {
     }
 }
 
-struct Completion<'a> {
-    commit: bool,
-    xid: u32,
-    children: &'a [u8],
+pub(super) fn finish<'a>(
+    record: &'a WalRecord,
+    schema: &HeapSchema,
+) -> Result<Option<Completion<'a>>> {
+    // ACCESS EXCLUSIVE locks are WAL-logged for hot standby. A heap
+    // rewrite or column change invalidates this catalog snapshot. Stop
+    // conservatively even if the DDL subsequently aborts.
+    if record.rmid == 8 && record.info & 0xf0 == 0 {
+        let mut data = &record.main_data[..];
+        for mut lock in array(&mut data, 12)?.chunks_exact(12) {
+            let _xid = lock.get_u32_le();
+            if lock.get_u32_le() == schema.relation().database
+                && lock.get_u32_le() == schema.table.src_table_id
+            {
+                return Err(Invalid("exclusive source lock invalidates physical schema"));
+            }
+        }
+    }
+    if record.rmid != 1 {
+        return Ok(None);
+    }
+    completion(record, schema.relation())
+}
+
+pub(super) struct Completion<'a> {
+    pub commit: bool,
+    pub xid: u32,
+    pub children: &'a [u8],
 }
 
 fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {

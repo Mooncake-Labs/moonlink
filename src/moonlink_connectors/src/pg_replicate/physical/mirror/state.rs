@@ -1,87 +1,198 @@
-//! A checkpoint is the set of live heap tuples at a WAL boundary with no
-//! outstanding table changes. On restart a newer Iceberg snapshot is allowed:
-//! replay up to its flush LSN rebuilds the TID index without re-emitting rows.
+//! All state needed to resume belongs to a single SQLite commit. The open
+//! transaction spans many source commits. A crash before COMMIT rolls it back
+//! to the previous WAL boundary, including the old pending transaction set.
 use super::*;
 use futures::TryStreamExt;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::{
+    borrow::Cow,
+    fs::{self, File},
+};
 use tokio_postgres::Client;
 
-// Stream checkpoints through a fixed buffer so a full-table mirror does
-// not allocate a second copy of its heap and TOAST data on every flush.
-struct ChecksumWriter {
-    file: File,
-    crc: u32,
-}
-
-impl Write for ChecksumWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = self.file.write(bytes)?;
-        self.crc = crc32c::crc32c_append(self.crc, &bytes[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-#[derive(bincode::Encode, bincode::Decode)]
-pub(super) struct State {
+#[derive(bincode::Encode, bincode::Decode, Clone, Debug)]
+pub(super) struct Checkpoint {
     pub position: WalPosition,
     pub applied: u64,
     pub relation: Relation,
     pub source: String,
     pub destination: (String, Vec<String>, String),
     pub slot: String,
-    pub toast: heap::Toast,
-    pub rows: HashMap<Tid, Vec<u8>>,
+    pub major: u32,
+    pub seed_pending: bool,
 }
 
-impl State {
-    pub fn load(dir: &Path) -> Result<Option<Self>> {
-        let bytes = match fs::read(dir.join("heap.v1")) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+pub(super) struct Store {
+    pub db: Connection,
+    // Keep the lock through cancellation of a blocking worker.
+    _lock: File,
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<(Self, Option<Checkpoint>)> {
+        fs::create_dir_all(dir)?;
+        let writer_lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("writer.lock"))?;
+        writer_lock
+            .try_lock()
+            .map_err(|_| Invalid("physical mirror directory already in use"))?;
+        let path = dir.join("physical.sqlite");
+        let db = Connection::open(&path)?;
+        // Full-page WAL can exceed 8 KiB. Store blobs in leaf pages instead
+        // of overflowing a small index page for almost every wide row. WAL
+        // mode avoids a rollback-journal sync on every dirty cache eviction.
+        db.execute_batch(
+            "PRAGMA page_size=16384;
+            PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=FULL;
+            PRAGMA fullfsync=ON;
+            PRAGMA journal_size_limit=67108864;
+            PRAGMA cache_size=-32768;
+            PRAGMA temp_store=FILE;
+            PRAGMA trusted_schema=OFF;
+            BEGIN IMMEDIATE;",
+        )?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 0 && version != 2 {
+            return Err(Invalid("unknown physical state version"));
+        }
+        if version == 0 {
+            db.execute_batch("CREATE TABLE checkpoint (k INTEGER PRIMARY KEY CHECK(k=1), data BLOB NOT NULL, crc INTEGER NOT NULL);
+                CREATE TABLE heap(tid INTEGER PRIMARY KEY, bytes BLOB NOT NULL, crc INTEGER NOT NULL, size INTEGER NOT NULL);
+                CREATE TABLE chunks(id INTEGER,seq INTEGER,tid INTEGER NOT NULL UNIQUE,bytes BLOB NOT NULL,crc INTEGER NOT NULL, PRIMARY KEY(id,seq)) WITHOUT ROWID;
+                CREATE TABLE pending(xid INTEGER NOT NULL,lsn INTEGER PRIMARY KEY,finish INTEGER NOT NULL,toast INTEGER NOT NULL,raw BLOB NOT NULL,size INTEGER NOT NULL);
+                CREATE INDEX pending_by_xid ON pending(xid,toast);
+                PRAGMA user_version=2;")?;
+        }
+        db.execute_batch(
+            "CREATE TEMP TABLE retired(tid INTEGER PRIMARY KEY);
+            CREATE TEMP TABLE ordered(lsn INTEGER PRIMARY KEY, xid INTEGER NOT NULL);",
+        )?;
+        let store = Self {
+            db,
+            _lock: writer_lock,
         };
-        let len = bytes
-            .len()
-            .checked_sub(4)
-            .ok_or(Invalid("truncated physical checkpoint"))?;
-        let (body, checksum) = bytes.split_at(len);
-        if checksum != crc32c::crc32c(body).to_le_bytes() {
-            return Err(Invalid("physical checkpoint checksum mismatch"));
-        }
-        let (state, n) = bincode::decode_from_slice(body, bincode::config::standard())
-            .map_err(|_| Invalid("invalid physical checkpoint"))?;
-        if n != body.len() {
-            return Err(Invalid("trailing physical checkpoint data"));
-        }
-        Ok(Some(state))
+        let checkpoint = if version == 0 {
+            store.import_legacy(dir)?
+        } else {
+            let (bytes, crc): (Vec<u8>, u32) =
+                store
+                    .db
+                    .query_row("SELECT data,crc FROM checkpoint WHERE k=1", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+            if crc32c::crc32c(&bytes) != crc {
+                return Err(Invalid("physical checkpoint checksum mismatch"));
+            }
+            Some(decode(&bytes)?)
+        };
+        Ok((store, checkpoint))
     }
 
-    // Sync the file and rename before allowing the primary to recycle WAL.
-    pub fn save(&self, dir: &Path) -> Result<()> {
-        let path = dir.join("heap.pending");
-        let mut output = BufWriter::with_capacity(
-            128 << 10,
-            ChecksumWriter {
-                file: File::create(&path)?,
-                crc: 0,
-            },
-        );
-        bincode::encode_into_std_write(self, &mut output, bincode::config::standard())
+    pub fn save(&self, checkpoint: &Checkpoint) -> Result<()> {
+        let bytes = bincode::encode_to_vec(checkpoint, bincode::config::standard())
             .map_err(|_| Invalid("cannot encode physical checkpoint"))?;
-        let ChecksumWriter { mut file, crc } = output.into_inner().map_err(|e| e.into_error())?;
-        file.write_all(&crc.to_le_bytes())?;
-        file.sync_all()?;
-        fs::rename(path, dir.join("heap.v1"))?;
-        File::open(dir)?.sync_all()?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO checkpoint VALUES(1,?1,?2)",
+            params![&bytes, crc32c::crc32c(&bytes)],
+        )?;
+        self.db.execute_batch("COMMIT; BEGIN IMMEDIATE")?;
         Ok(())
     }
 
-    /// The caller holds SHARE, excluding writers, rewrites and vacuum. SQL
+    pub fn insert(&self, tid: Tid, bytes: &[u8]) -> Result<()> {
+        if tid.1 == 0 {
+            return Err(Invalid("invalid heap offset"));
+        }
+        self.db
+            .prepare_cached("INSERT INTO heap(tid,bytes,crc,size) VALUES(?1,?2,?3,?4)")?
+            .execute(params![
+                heap::tid_key(tid),
+                pack(bytes).as_ref(),
+                crc32c::crc32c(bytes),
+                bytes.len()
+            ])?;
+        Ok(())
+    }
+
+    pub fn remove(&self, tid: Tid) -> Result<Vec<u8>> {
+        let row = self
+            .db
+            .prepare_cached("DELETE FROM heap WHERE tid=?1 RETURNING bytes,crc,size")?
+            .query_row([heap::tid_key(tid)], checked_tuple)
+            .optional()?;
+        row.ok_or(Invalid("missing heap predecessor"))
+    }
+
+    // The previous format stored fully assembled TOAST values and a map
+    // from chunk TID to value ID. Chunk TIDs are only used for retirement.
+    fn import_legacy(&self, dir: &Path) -> Result<Option<Checkpoint>> {
+        #[derive(bincode::Decode)]
+        struct Legacy {
+            position: WalPosition,
+            applied: u64,
+            relation: Relation,
+            source: String,
+            destination: (String, Vec<String>, String),
+            slot: String,
+            tids: HashMap<Tid, u32>,
+            values: HashMap<u32, (u32, Vec<u8>)>,
+            rows: HashMap<Tid, Vec<u8>>,
+        }
+        let bytes = match fs::read(dir.join("heap.v1")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let (body, crc) = bytes.split_at(
+            bytes
+                .len()
+                .checked_sub(4)
+                .ok_or(Invalid("truncated physical checkpoint"))?,
+        );
+        if crc != crc32c::crc32c(body).to_le_bytes() {
+            return Err(Invalid("physical checkpoint checksum mismatch"));
+        }
+        let old: Legacy = decode(body)?;
+        let seed_pending = old.applied == 0 && !old.rows.is_empty();
+        for (tid, tuple) in old.rows {
+            self.insert(tid, &tuple)?;
+        }
+        let mut tids: HashMap<u32, Vec<Tid>> = HashMap::new();
+        for (tid, id) in old.tids {
+            tids.entry(id).or_default().push(tid);
+        }
+        for (id, (count, data)) in old.values {
+            let indices = tids
+                .remove(&id)
+                .ok_or(Invalid("missing legacy TOAST TIDs"))?;
+            if count == 0 || indices.len() != count as usize || data.len() < indices.len() {
+                return Err(Invalid("inconsistent legacy TOAST count"));
+            }
+            for (i, tid) in indices.iter().enumerate() {
+                let part =
+                    &data[i * data.len() / indices.len()..(i + 1) * data.len() / indices.len()];
+                heap::Toast(&self.db).append(*tid, id, i as u32, part)?;
+            }
+        }
+        if !tids.is_empty() {
+            return Err(Invalid("incomplete legacy TOAST data"));
+        }
+        Ok(Some(Checkpoint {
+            position: old.position,
+            applied: old.applied,
+            relation: old.relation,
+            source: old.source,
+            destination: old.destination,
+            slot: old.slot,
+            major: 0,
+            seed_pending,
+        }))
+    }
+    /// A repeatable-read snapshot pins visible tuples against vacuum. SQL
     /// chooses only visible CTIDs. We need each tuple's actual storage bytes
     /// for subsequent WAL updates with prefix/suffix compression.
     pub async fn seed(&mut self, client: &Client, name: &str, schema: &HeapSchema) -> Result<()> {
@@ -107,7 +218,7 @@ impl State {
             tokio::pin!(chunks);
             while let Some(chunk) = chunks.try_next().await? {
                 let tid = (chunk.get::<_, i64>(0) as u32, chunk.get::<_, i16>(1) as u16);
-                self.toast.append(
+                heap::Toast(&self.db).append(
                     tid,
                     chunk.get(2),
                     chunk.get::<_, i32>(3) as u32,
@@ -129,11 +240,61 @@ impl State {
             let data: &[u8] = page.get(2);
             for off in page.get::<_, Vec<i16>>(1) {
                 let tuple = heap::image_tuple(data, Some(0), off as u16)?;
-                self.rows.insert((block, off as u16), tuple.to_vec());
+                self.insert((block, off as u16), tuple)?;
             }
         }
         Ok(())
     }
+}
+
+fn decode<T: bincode::Decode<()>>(body: &[u8]) -> Result<T> {
+    let (value, consumed) = bincode::decode_from_slice(body, bincode::config::standard())
+        .map_err(|_| Invalid("invalid physical checkpoint"))?;
+    if consumed != body.len() {
+        return Err(Invalid("trailing physical checkpoint data"));
+    }
+    Ok(value)
+}
+
+// Compress only when it saves space. Size equality identifies verbatim bytes.
+// The original tuple checksum or PostgreSQL record CRC is verified after
+// unpacking. Bound the allocation even if a stored length is corrupted.
+const PACK_LIMIT: usize = 64 << 10;
+
+pub(super) fn pack(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if (512..=PACK_LIMIT).contains(&bytes.len()) {
+        let packed = lz4_flex::block::compress(bytes);
+        if packed.len() + 64 < bytes.len() {
+            return Cow::Owned(packed);
+        }
+    }
+    Cow::Borrowed(bytes)
+}
+
+pub(super) fn unpack(bytes: &[u8], size: usize) -> rusqlite::Result<Vec<u8>> {
+    if bytes.len() == size {
+        return Ok(bytes.to_vec());
+    }
+    if bytes.len() < size && size <= PACK_LIMIT {
+        if let Ok(raw) = lz4_flex::block::decompress(bytes, size) {
+            if raw.len() == size {
+                return Ok(raw);
+            }
+        }
+    }
+    Err(corrupt("invalid compressed physical state"))
+}
+
+fn corrupt(reason: &'static str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, reason.into())
+}
+
+pub(super) fn checked_tuple(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vec<u8>> {
+    let bytes = unpack(row.get_ref(0)?.as_blob()?, row.get(2)?)?;
+    if crc32c::crc32c(&bytes) != row.get::<_, u32>(1)? {
+        return Err(corrupt("physical tuple checksum mismatch"));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -141,13 +302,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_compression_is_bounded_and_lossless() {
+        let wide = vec![9; 8192];
+        let packed = pack(&wide);
+        assert!(packed.len() < wide.len());
+        assert_eq!(unpack(&packed, wide.len()).unwrap(), wide);
+        assert!(unpack(&packed, usize::MAX).is_err());
+        assert!(unpack(&packed, wide.len() - 1).is_err());
+        assert!(matches!(pack(b"short"), Cow::Borrowed(_)));
+    }
+
+    fn checkpoint() -> Checkpoint {
+        Checkpoint {
+            position: WalPosition {
+                system_id: 123,
+                timeline: 1,
+                lsn: 1024,
+            },
+            applied: 512,
+            relation: Relation {
+                tablespace: 1,
+                database: 2,
+                relfilenode: 3,
+            },
+            slot: "mirror".into(),
+            source: "source".into(),
+            destination: ("warehouse".into(), vec!["public".into()], "events".into()),
+            major: 17,
+            seed_pending: false,
+        }
+    }
+
+    #[test]
+    fn changes_and_pending_transactions_share_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, state) = Store::open(dir.path()).unwrap();
+        assert!(state.is_none());
+        assert!(Store::open(dir.path()).is_err());
+        store.insert((42, 1), b"committed").unwrap();
+        store
+            .db
+            .execute("INSERT INTO pending VALUES(7,768,800,0,x'12',1)", [])
+            .unwrap();
+        store.save(&checkpoint()).unwrap();
+        store.db.execute("DELETE FROM pending", []).unwrap();
+        store.remove((42, 1)).unwrap();
+        store.insert((42, 2), b"unsynced").unwrap();
+        drop(store);
+
+        let (store, state) = Store::open(dir.path()).unwrap();
+        assert_eq!(state.unwrap().position, checkpoint().position);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT xid FROM pending", [], |r| r.get::<_, u32>(0))
+                .unwrap(),
+            7
+        );
+        assert_eq!(store.remove((42, 1)).unwrap(), b"committed");
+        assert!(store.remove((42, 2)).is_err());
+    }
+
+    #[test]
+    fn corrupt_sqlite_rows_and_checkpoints_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(dir.path()).unwrap();
+        store.insert((1, 1), b"original").unwrap();
+        store.save(&checkpoint()).unwrap();
+        store.db.execute("UPDATE heap SET bytes=x'11'", []).unwrap();
+        assert!(store.remove((1, 1)).is_err());
+        store
+            .db
+            .execute_batch("UPDATE checkpoint SET data=x'11'; COMMIT")
+            .unwrap();
+        drop(store);
+        assert!(matches!(
+            Store::open(dir.path()),
+            Err(Invalid("physical checkpoint checksum mismatch"))
+        ));
+    }
+
+    #[test]
+    fn import_v1_once_and_keep_pending_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = checkpoint();
+        let legacy = (
+            c.position,
+            0u64,
+            c.relation,
+            c.source,
+            c.destination,
+            c.slot,
+            (
+                HashMap::from([((8u32, 1u16), 9u32), ((8, 2), 9)]),
+                HashMap::from([(9u32, (2u32, b"value".to_vec()))]),
+            ),
+            HashMap::from([((13u32, 1u16), b"row".to_vec())]),
+        );
+        let mut bytes = bincode::encode_to_vec(legacy, bincode::config::standard()).unwrap();
+        bytes.extend_from_slice(&crc32c::crc32c(&bytes).to_le_bytes());
+        let path = dir.path().join("heap.v1");
+        fs::write(&path, bytes).unwrap();
+        let (store, state) = Store::open(dir.path()).unwrap();
+        let mut state = state.unwrap();
+        assert!(state.seed_pending);
+        assert_eq!(state.major, 0);
+        state.major = 17;
+        store.save(&state).unwrap();
+        drop(store);
+        fs::write(path, b"stale").unwrap();
+        let (store, state) = Store::open(dir.path()).unwrap();
+        assert_eq!(state.unwrap().major, 17);
+        assert_eq!(store.remove((13, 1)).unwrap(), b"row");
+        let actual: String = store
+            .db
+            .query_row(
+                "SELECT group_concat(bytes,'' ORDER BY seq) FROM chunks WHERE id=9",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(actual, "value");
+    }
+
+    #[test]
     fn corrupt_checkpoint_is_never_treated_as_a_fresh_mirror() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(State::load(dir.path()).unwrap().is_none());
         let path = dir.path().join("heap.v1");
         for bytes in [b"".as_slice(), b"123", b"bad-checksum"] {
             fs::write(&path, bytes).unwrap();
-            assert!(State::load(dir.path()).is_err());
+            assert!(Store::open(dir.path()).is_err());
         }
     }
 }

@@ -67,7 +67,7 @@ impl HeapSchema {
     pub(in crate::pg_replicate::physical) fn tuple_with_toast(
         &self,
         bytes: &[u8],
-        toast: Option<&Toast>,
+        toast: Option<&Toast<'_>>,
     ) -> Result<TableRow> {
         let (bitmap, data) = split_tuple(bytes, self.columns().len())?;
         let mut pos: usize = 0;
@@ -97,7 +97,7 @@ impl HeapSchema {
         typ: &Type,
         data: &[u8],
         pos: &mut usize,
-        toast: Option<&Toast>,
+        toast: Option<&Toast<'_>>,
     ) -> Result<Cell> {
         let &(len, align) = self
             .layouts

@@ -10,7 +10,7 @@ pub struct Relation {
 }
 
 /// One referenced buffer. Images are left in their original on-wire encoding.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Block {
     pub id: u8,
     pub relation: Relation,
@@ -20,11 +20,13 @@ pub struct Block {
     /// Offset of the omitted zero-filled hole in an uncompressed image.
     /// None for compressed images and blocks without an image.
     pub image_hole: Option<usize>,
+    // Compression flag, offset and length of the omitted hole.
+    pub(super) compressed: Option<(u8, usize, usize)>,
     pub data: Bytes,
 }
 
 /// A validated XLogRecord. Block and main payloads are slices of the raw bytes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct WalRecord {
     pub start_lsn: u64,
     pub end_lsn: u64,
@@ -125,15 +127,29 @@ impl WalRecord {
                     }
                     let mut image_len = 0;
                     let mut image_hole = None;
+                    let mut compressed = None;
                     if flags & 0x10 != 0 {
                         image_len = header.try_get_u16_le().map_err(truncated)? as usize;
                         let offset = header.try_get_u16_le().map_err(truncated)? as usize;
                         let image_flags = header.try_get_u8().map_err(truncated)?;
                         let compression = if major == 14 { 0x02 } else { 0x1c };
-                        if image_flags & compression == 0 {
+                        let method = image_flags & compression;
+                        if method == 0 {
                             image_hole = Some(offset);
-                        } else if image_flags & 1 != 0 {
-                            header.try_get_u16_le().map_err(truncated)?; // hole length
+                        } else {
+                            let hole = if image_flags & 1 != 0 {
+                                header.try_get_u16_le().map_err(truncated)? as usize
+                            } else {
+                                0
+                            };
+                            if !method.is_power_of_two()
+                                || offset + hole > 8192
+                                || image_len == 0
+                                || image_len >= 8192 - hole
+                            {
+                                return Err(invalid("invalid compressed block image"));
+                            }
+                            compressed = Some((method, offset, hole));
                         }
                     }
                     if flags & 0x80 == 0 {
@@ -150,6 +166,7 @@ impl WalRecord {
                         number: header.try_get_u32_le().map_err(truncated)?,
                         image: Bytes::new(),
                         image_hole,
+                        compressed,
                         data: Bytes::new(),
                     };
                     payload += image_len + data_len;

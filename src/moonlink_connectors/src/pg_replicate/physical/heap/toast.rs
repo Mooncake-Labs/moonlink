@@ -4,39 +4,39 @@ use super::{
     datum::{int, split_tuple},
     Invalid, RawChange, Result, Tid,
 };
-use std::collections::HashMap;
+use rusqlite::{params, Connection};
 
 const SIZE_MASK: u32 = (1 << 30) - 1;
 const MAX_DATUM: usize = 64 << 20;
 
-#[derive(Default, bincode::Encode, bincode::Decode)]
-pub(in crate::pg_replicate::physical) struct Toast {
-    tids: HashMap<Tid, u32>,
-    values: HashMap<u32, (u32, Vec<u8>)>,
-}
+pub(in crate::pg_replicate::physical) struct Toast<'a>(
+    pub(in crate::pg_replicate::physical) &'a Connection,
+);
 
-impl Toast {
+impl Toast<'_> {
     pub(in crate::pg_replicate::physical) fn append(
-        &mut self,
+        &self,
         tid: Tid,
         id: u32,
         seq: u32,
         data: &[u8],
     ) -> Result<()> {
-        let (next, bytes) = self.values.entry(id).or_default();
-        if seq != *next
-            || data.is_empty()
-            || bytes.len() + data.len() > MAX_DATUM
-            || self.tids.insert(tid, id).is_some()
-        {
-            return Err(Invalid("invalid, missing or oversized TOAST chunk"));
+        if data.is_empty() || data.len() > MAX_DATUM || tid.1 == 0 {
+            return Err(Invalid("invalid TOAST chunk"));
         }
-        bytes.extend_from_slice(data);
-        *next += 1;
+        self.0
+            .prepare_cached("INSERT INTO chunks(id,seq,tid,bytes,crc) VALUES(?1,?2,?3,?4,?5)")?
+            .execute(params![
+                id,
+                seq,
+                super::tid_key(tid),
+                data,
+                crc32c::crc32c(data)
+            ])?;
         Ok(())
     }
 
-    fn insert(&mut self, tid: Tid, tuple: &[u8]) -> Result<()> {
+    fn insert(&self, tid: Tid, tuple: &[u8]) -> Result<()> {
         let (nulls, data) = split_tuple(tuple, 3)?;
         if !nulls.is_empty() {
             return Err(Invalid("null TOAST attribute"));
@@ -54,11 +54,7 @@ impl Toast {
 
     /// Collect before decoding the main heap and purge afterwards: WAL can
     /// delete toast chunks before logging the row that still needs them.
-    pub(in crate::pg_replicate::physical) fn collect(
-        &mut self,
-        change: RawChange<'_>,
-        retired: &mut Vec<u32>,
-    ) -> Result<()> {
+    pub(in crate::pg_replicate::physical) fn collect(&self, change: RawChange<'_>) -> Result<()> {
         match change {
             RawChange::Insert(tid, bytes, _) => self.insert(tid, bytes)?,
             RawChange::MultiInsert(tuples) => {
@@ -67,48 +63,71 @@ impl Toast {
                 }
             }
             RawChange::Delete(tid, _) | RawChange::Cancel(tid) => {
-                let id = self
-                    .tids
-                    .remove(&tid)
-                    .ok_or(Invalid("missing deleted TOAST chunk"))?;
-                retired.push(id);
+                if self
+                    .0
+                    .prepare_cached("INSERT INTO retired(tid) SELECT tid FROM chunks WHERE tid=?1")?
+                    .execute([super::tid_key(tid)])?
+                    != 1
+                {
+                    return Err(Invalid("missing deleted TOAST chunk"));
+                }
             }
             _ => return Err(Invalid("unsupported TOAST operation")),
         }
         Ok(())
     }
 
-    pub(in crate::pg_replicate::physical) fn purge(&mut self, retired: Vec<u32>) {
-        for id in retired {
-            self.values.remove(&id);
-        }
+    pub(in crate::pg_replicate::physical) fn purge(&self) -> Result<()> {
+        self.0.execute_batch(
+            "DELETE FROM chunks WHERE tid IN (SELECT tid FROM retired); DELETE FROM retired;",
+        )?;
+        Ok(())
     }
 
-    pub(super) fn resolve(&self, pointer: &[u8], oid: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
+    pub(super) fn resolve(&self, pointer: &[u8], oid: u32) -> Result<Vec<u8>> {
         let raw = int(pointer, 2)?
             .checked_sub(4)
             .ok_or(Invalid("bad TOAST size"))? as usize;
         let info = int(pointer, 6)?;
         let stored = (info & SIZE_MASK) as usize;
-        let (_, bytes) = self
-            .values
-            .get(&int(pointer, 10)?)
-            .ok_or(Invalid("missing TOAST value"))?;
         if pointer.get(..2) != Some(&[1, 18])
             || int(pointer, 14)? != oid
-            || bytes.len() != stored
             || stored > raw
+            || raw > MAX_DATUM
         {
-            return Err(Invalid("invalid external TOAST pointer"));
+            return Err(Invalid("invalid or oversized external TOAST pointer"));
+        }
+        let mut query = self
+            .0
+            .prepare_cached("SELECT seq, bytes, crc FROM chunks WHERE id=?1 ORDER BY seq")?;
+        let mut chunks = query.query([int(pointer, 10)?])?;
+        let mut bytes = Vec::with_capacity(stored);
+        let mut next = 0u32;
+        while let Some(row) = chunks.next()? {
+            let chunk = row
+                .get_ref(1)?
+                .as_blob()
+                .map_err(|_| Invalid("invalid TOAST chunk type"))?;
+            if row.get::<_, u32>(0)? != next
+                || bytes.len() + chunk.len() > stored
+                || row.get::<_, u32>(2)? != crc32c::crc32c(chunk)
+            {
+                return Err(Invalid("missing or corrupt TOAST chunk"));
+            }
+            bytes.extend_from_slice(chunk);
+            next += 1;
+        }
+        if bytes.len() != stored {
+            return Err(Invalid("incomplete external TOAST value"));
         }
         if stored == raw {
-            return Ok(bytes.as_slice().into());
+            return Ok(bytes);
         }
-        let header = int(bytes, 0)?;
+        let header = int(&bytes, 0)?;
         if (header & SIZE_MASK) as usize != raw || header >> 30 != info >> 30 {
             return Err(Invalid("inconsistent TOAST compression header"));
         }
-        Ok(decompress(bytes)?.into())
+        decompress(&bytes)
     }
 }
 
@@ -130,7 +149,7 @@ pub(super) fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn pglz(data: &[u8], size: usize) -> Result<Vec<u8>> {
+pub(super) fn pglz(data: &[u8], size: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(size);
     let mut input = data.iter().copied().peekable();
     while let Some(flags) = input.next() {

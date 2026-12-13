@@ -33,6 +33,10 @@ pub enum PhysicalError {
     Sink(#[from] crate::Error),
     #[error(transparent)]
     Storage(#[from] moonlink::Error),
+    #[error("physical state store: {0}")]
+    State(#[from] rusqlite::Error),
+    #[error("physical state worker: {0}")]
+    Worker(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -67,6 +71,7 @@ pub struct PhysicalStream {
     driver: JoinHandle<()>,
     uri: String,
     decoder: Decoder,
+    major: u32,
     position: WalPosition,
     flushed: u64,
     stopped: bool,
@@ -185,6 +190,7 @@ impl PhysicalStream {
             driver,
             uri: uri.to_owned(),
             decoder,
+            major: version / 10000,
             position,
             flushed: 0,
             stopped: false,
@@ -212,6 +218,23 @@ impl PhysicalStream {
             self.driver.abort();
         }
         result
+    }
+
+    // Drain only data already received. Never wait for a batch to fill while
+    // the clock for a checkpoint or a shutdown request is running.
+    async fn next_batch(&mut self) -> Result<Vec<WalRecord>> {
+        let first = self.next_record().await?;
+        let mut bytes = first.raw.len();
+        let mut records = vec![first];
+        while records.len() < 512 && bytes < (1 << 20) {
+            let Some(record) = self.decoder.next()? else {
+                break;
+            };
+            self.position.lsn = record.end_lsn;
+            bytes += record.raw.len();
+            records.push(record);
+        }
+        Ok(records)
     }
 
     async fn read_record(&mut self) -> Result<WalRecord> {
@@ -247,6 +270,23 @@ impl PhysicalStream {
         self.status(self.position.lsn).await?;
         self.flushed = self.position.lsn;
         Ok(())
+    }
+
+    async fn with_heartbeat<T>(&mut self, task: impl std::future::Future<Output = T>) -> Result<T> {
+        tokio::pin!(task);
+        loop {
+            tokio::select! {
+                result = &mut task => return Ok(result),
+                _ = tokio::time::sleep_until(self.next_status) => {
+                    if let Err(error) = self.status(self.flushed).await {
+                        // A blocking worker retains the writer lock. Do not
+                        // detach it and race a replacement writer on reconnect.
+                        let _ = task.await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
     }
 
     async fn status(&mut self, flush: u64) -> Result<()> {
