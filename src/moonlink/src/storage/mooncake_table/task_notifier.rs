@@ -7,19 +7,24 @@ use tokio::sync::mpsc::Sender;
 
 /// Counts the background tasks of one table that may still read or write its files.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct InFlightTasks(Arc<AtomicUsize>);
+pub(crate) struct InFlightTasks {
+    count: Arc<AtomicUsize>,
+    // Shared with the table and every detached task that can touch the
+    // warehouse. The last such task, not the event loop, releases the lock.
+    pub(super) writer_lock: Option<Arc<std::fs::File>>,
+}
 
 impl InFlightTasks {
     pub(crate) fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.count.load(Ordering::SeqCst)
     }
 
     /// Register a new background task, which reports its result through the returned notifier.
     pub(crate) fn notifier(&self, tx: Sender<TableEvent>) -> TaskNotifier {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
         TaskNotifier {
             tx,
-            in_flight: Some(self.0.clone()),
+            in_flight: Some(self.clone()),
         }
     }
 }
@@ -30,7 +35,7 @@ impl InFlightTasks {
 /// which would discard it together with the cache pins it carries.
 pub(crate) struct TaskNotifier {
     tx: Sender<TableEvent>,
-    in_flight: Option<Arc<AtomicUsize>>,
+    in_flight: Option<InFlightTasks>,
 }
 
 impl TaskNotifier {
@@ -45,7 +50,7 @@ impl TaskNotifier {
 
     fn release(&mut self) {
         if let Some(in_flight) = self.in_flight.take() {
-            in_flight.fetch_sub(1, Ordering::SeqCst);
+            in_flight.count.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }

@@ -25,6 +25,16 @@ use moonlink::{
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio_postgres::types::PgLsn;
 
+/// Storage policy fixed at bootstrap for the lifetime of the mirror.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum TemporalMode {
+    /// Use native Iceberg fields and reject unrepresentable values.
+    #[default]
+    Native,
+    /// Use ISO text for date/time/timestamp fields, including special values.
+    Text,
+}
+
 pub struct PhysicalMirror {
     stream: PhysicalStream,
     worker: Option<Worker>,
@@ -33,13 +43,34 @@ pub struct PhysicalMirror {
     table: TableResources,
     handler: moonlink::TableHandler,
     durable: u64,
-    stopped: bool,
+    live: Option<LiveWriter>,
+}
+
+// On an error or cancellation step/checkpoint cannot be resumed. Closing
+// this guard synchronously also invalidates cached reads and wakes LSN waiters,
+// even if the handler has not yet responded to abort().
+struct LiveWriter(tokio::sync::watch::Sender<moonlink::TableStatus>);
+
+impl Drop for LiveWriter {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|status| {
+            if matches!(status, moonlink::TableStatus::Healthy) {
+                *status = moonlink::TableStatus::Errored(
+                    "physical mirror stopped, reacquire a reader after reconnect".into(),
+                );
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 impl Drop for PhysicalMirror {
     fn drop(&mut self) {
         // The timer and the event loop each own a sender. Dropping just the
         // public resources would leave a second writer alive on reconnect.
+        self.live.take();
         self.handler.abort();
     }
 }
@@ -48,6 +79,16 @@ impl PhysicalMirror {
     /// Store a physical mirror in a local Iceberg warehouse. Give each
     /// database/table its own private root, separate from the source cluster.
     pub async fn open_local(uri: &str, slot: &str, name: TableName, root: &Path) -> Result<Self> {
+        Self::open_local_with_temporal_mode(uri, slot, name, root, TemporalMode::Native).await
+    }
+
+    pub async fn open_local_with_temporal_mode(
+        uri: &str,
+        slot: &str,
+        name: TableName,
+        root: &Path,
+        temporal: TemporalMode,
+    ) -> Result<Self> {
         use moonlink::{
             AccessorConfig, IcebergCatalogConfig, IcebergTableConfig, MooncakeTableConfig,
             MoonlinkTableConfig, ObjectStorageCache, ObjectStorageCacheConfig, StorageConfig,
@@ -77,7 +118,7 @@ impl PhysicalMirror {
                 accessor_config: accessor,
             },
         };
-        Self::open(
+        Self::open_with_temporal_mode(
             uri,
             slot,
             name,
@@ -94,6 +135,7 @@ impl PhysicalMirror {
                     iceberg_table_config: config,
                 },
             },
+            temporal,
         )
         .await
     }
@@ -119,7 +161,19 @@ impl PhysicalMirror {
         slot: &str,
         name: TableName,
         directory: &Path,
+        components: TableComponents,
+    ) -> Result<Self> {
+        Self::open_with_temporal_mode(uri, slot, name, directory, components, TemporalMode::Native)
+            .await
+    }
+
+    pub async fn open_with_temporal_mode(
+        uri: &str,
+        slot: &str,
+        name: TableName,
+        directory: &Path,
         mut components: TableComponents,
+        temporal: TemporalMode,
     ) -> Result<Self> {
         let (client, connection) = ReplicationClient::connect(uri, false).await?;
         tokio::spawn(async move {
@@ -191,7 +245,14 @@ impl PhysicalMirror {
             config.namespace.clone(),
             config.table_name.clone(),
         );
-        let source = format!("{:?} {:?}", schema.table, schema.toast);
+        // Preserve the original native schema identity for existing checkpoints.
+        let mut source = format!("{:?} {:?}", schema.table, schema.toast);
+        let schema = if temporal == TemporalMode::Text {
+            source.push_str(" temporal=text");
+            schema.with_temporal_text()
+        } else {
+            schema
+        };
         let fetcher = IcebergSnapshotFetcher::new(config.clone()).await?;
         let durable = fetcher.get_flush_lsn().await?.unwrap_or(0);
         let checkpoint = match previous {
@@ -206,7 +267,7 @@ impl PhysicalMirror {
                     return Err(Invalid("source relation changed"));
                 }
                 if state.source != source {
-                    return Err(Invalid("source schema changed"));
+                    return Err(Invalid("source schema or temporal mode changed"));
                 }
                 if state.destination != target {
                     return Err(Invalid("Iceberg destination changed"));
@@ -274,7 +335,7 @@ impl PhysicalMirror {
         let settings = &mut components.moonlink_table_config.mooncake_table_config;
         settings.append_only = false;
         settings.row_identity = IdentityProp::FullRow;
-        let (table, handler) = build_owned_table(
+        let (table, handler, status) = build_owned_table(
             "physical-writer".into(),
             schema.arrow.clone(),
             directory_path
@@ -284,6 +345,7 @@ impl PhysicalMirror {
             // Leave room for WAL transport and read materialization in a
             // 200 ms budget. This only schedules in-process union snapshots.
             || moonlink::TableHandlerTimer::with_snapshot_interval(Duration::from_millis(40)),
+            Some(store.writer_lock.clone()),
         )
         .await?;
         let seed = checkpoint.seed_pending;
@@ -306,7 +368,7 @@ impl PhysicalMirror {
             durable,
             applied,
             restart: position,
-            stopped: false,
+            live: Some(LiveWriter(status)),
         };
         if seed {
             mirror.work(Worker::bootstrap).await?;
@@ -344,21 +406,21 @@ impl PhysicalMirror {
     /// Process a single record for callers controlling the checkpoint cadence.
     /// Discard the mirror after cancellation or any error.
     pub async fn step(&mut self) -> Result<Option<u64>> {
-        if self.stopped {
-            return Err(Invalid("reopen the physical mirror"));
-        }
-        self.stopped = true;
+        let live = self
+            .live
+            .take()
+            .ok_or(Invalid("reopen the physical mirror"))?;
         self.table.table_event_manager.check_healthy()?;
         let record = self.stream.next_record().await?;
         let result = self.work(move |w| w.process(&[record])).await?;
-        self.stopped = false;
+        self.live = Some(live);
         Ok(result)
     }
 
     /// Checkpoint open transactions too. They can span many snapshots and
     /// no longer pin the physical replication slot.
     pub async fn run_until(mut self, stop: impl std::future::Future<Output = ()>) -> Result<u64> {
-        if self.stopped {
+        if self.live.is_none() {
             return Err(Invalid("reopen the physical mirror"));
         }
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -397,10 +459,10 @@ impl PhysicalMirror {
     }
 
     async fn checkpoint_inner(&mut self, streaming: bool) -> Result<WalPosition> {
-        if self.stopped {
-            return Err(Invalid("reopen the physical mirror"));
-        }
-        self.stopped = true;
+        let live = self
+            .live
+            .take()
+            .ok_or(Invalid("reopen the physical mirror"))?;
         self.table.table_event_manager.check_healthy()?;
         let request = if self.applied > self.durable {
             let start = request_flush(&mut self.table.table_event_manager, self.applied);
@@ -414,7 +476,9 @@ impl PhysicalMirror {
         } else {
             None
         };
-        self.finish_checkpoint(streaming, request).await
+        let pos = self.finish_checkpoint(streaming, request).await?;
+        self.live = Some(live);
+        Ok(pos)
     }
 
     async fn finish_checkpoint(
@@ -460,7 +524,6 @@ impl PhysicalMirror {
             "physical checkpoint persisted"
         );
         self.restart = pos;
-        self.stopped = false;
         Ok(pos)
     }
 

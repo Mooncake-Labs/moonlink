@@ -5,22 +5,61 @@ use super::{
     Invalid, Result,
 };
 
+// PostgreSQL can store JSONB deeper than 64 levels. Keep traversal state
+// on the heap so nesting depth cannot exhaust the decoder thread's stack.
+struct Frame<'a> {
+    entries: Vec<(u32, &'a [u8])>,
+    count: usize,
+    index: usize,
+    object: bool,
+    scalar: bool,
+}
+
 pub(super) fn render(bytes: &[u8]) -> Result<String> {
     let mut out = String::with_capacity(bytes.len());
-    container(bytes, &mut out, 0)?;
+    let mut stack = vec![container(bytes, &mut out, true)?];
+    while let Some(frame) = stack.last_mut() {
+        let i = frame.index;
+        if i == frame.count {
+            if !frame.scalar {
+                out.push(if frame.object { '}' } else { ']' });
+            }
+            stack.pop();
+            continue;
+        }
+        frame.index += 1;
+        if i != 0 {
+            out.push_str(", ");
+        }
+        let (kind, b) = if frame.object {
+            string(frame.entries[i].1, &mut out)?;
+            out.push_str(": ");
+            frame.entries[i + frame.count]
+        } else {
+            frame.entries[i]
+        };
+        match kind {
+            0 => string(b, &mut out)?,
+            1 if int(b, 0)? as usize == b.len() * 4 => {
+                out.push_str(&decimal(&b[4..])?.to_plain_string())
+            }
+            2 if b.is_empty() => out.push_str("false"),
+            3 if b.is_empty() => out.push_str("true"),
+            4 if b.is_empty() => out.push_str("null"),
+            5 => stack.push(container(b, &mut out, false)?),
+            _ => return Err(Invalid("invalid JSONB value")),
+        }
+    }
     Ok(out)
 }
 
-fn container(bytes: &[u8], out: &mut String, depth: u8) -> Result<()> {
-    if depth > 64 {
-        return Err(Invalid("JSONB nesting exceeds 64 levels"));
-    }
+fn container<'a>(bytes: &'a [u8], out: &mut String, root: bool) -> Result<Frame<'a>> {
     let header = int(bytes, 0)?;
     let count = (header & 0x0fff_ffff) as usize;
     let (object, scalar) = match header >> 28 {
         2 => (true, false),
         4 => (false, false),
-        5 if count == 1 && depth == 0 => (false, true),
+        5 if count == 1 && root => (false, true),
         _ => return Err(Invalid("invalid JSONB container")),
     };
     let n = if object { count * 2 } else { count };
@@ -62,37 +101,43 @@ fn container(bytes: &[u8], out: &mut String, depth: u8) -> Result<()> {
     if !scalar {
         out.push(if object { '{' } else { '[' });
     }
-    for i in 0..count {
-        if i != 0 {
-            out.push_str(", ");
-        }
-        let (kind, b) = if object {
-            string(entries[i].1, out)?;
-            out.push_str(": ");
-            entries[i + count]
-        } else {
-            entries[i]
-        };
-        match kind {
-            0 => string(b, out)?,
-            1 if int(b, 0)? as usize == b.len() * 4 => {
-                out.push_str(&decimal(&b[4..])?.to_plain_string())
-            }
-            2 if b.is_empty() => out.push_str("false"),
-            3 if b.is_empty() => out.push_str("true"),
-            4 if b.is_empty() => out.push_str("null"),
-            5 => container(b, out, depth + 1)?,
-            _ => return Err(Invalid("invalid JSONB value")),
-        }
-    }
-    if !scalar {
-        out.push(if object { '}' } else { ']' });
-    }
-    Ok(())
+    Ok(Frame {
+        entries,
+        count,
+        index: 0,
+        object,
+        scalar,
+    })
 }
 
 fn string(b: &[u8], out: &mut String) -> Result<()> {
     let s = std::str::from_utf8(b).map_err(|_| Invalid("invalid UTF8 in JSONB"))?;
     out.push_str(&serde_json::to_string(s).map_err(|_| Invalid("invalid JSONB string"))?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deeply_nested_jsonb_does_not_recurse() {
+        let depth = 4096;
+        let mut bytes = Vec::new();
+        for i in (0..depth).rev() {
+            bytes.extend_from_slice(&0x40000001_u32.to_le_bytes());
+            let entry = if i == 0 {
+                0x40000000
+            } else {
+                0x50000000 | (i * 8)
+            };
+            bytes.extend_from_slice(&(entry as u32).to_le_bytes());
+        }
+        assert_eq!(
+            render(&bytes).unwrap(),
+            format!("{}null{}", "[".repeat(depth), "]".repeat(depth))
+        );
+        bytes.pop();
+        assert!(render(&bytes).is_err());
+    }
 }

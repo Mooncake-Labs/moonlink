@@ -82,12 +82,13 @@ pub async fn build_table_components(
     replication_state: &ReplicationState,
     table_components: TableComponents,
 ) -> Result<TableResources> {
-    let (resources, _handler) = build_owned_table(
+    let (resources, _handler, _) = build_owned_table(
         mooncake_table_id,
         arrow_schema,
         base_path,
         table_components,
         create_table_handler_timers,
+        None,
     )
     .await?;
     Ok(resources)
@@ -101,7 +102,12 @@ pub(super) async fn build_owned_table(
     base_path: &str,
     table_components: TableComponents,
     create_timers: fn() -> moonlink::TableHandlerTimer,
-) -> Result<(TableResources, TableHandler)> {
+    writer_lock: Option<Arc<std::fs::File>>,
+) -> Result<(
+    TableResources,
+    TableHandler,
+    watch::Sender<moonlink::TableStatus>,
+)> {
     // Recreate write-through cache directory.
     let write_cache_path = PathBuf::from(base_path).join(&mooncake_table_id);
     recreate_directory(&write_cache_path).await?;
@@ -119,7 +125,7 @@ pub(super) async fn build_owned_table(
             )
         })?;
 
-    let table = MooncakeTable::new(
+    let mut table = MooncakeTable::new(
         arrow_schema,
         mooncake_table_id,
         get_next_table_id(),
@@ -143,6 +149,9 @@ pub(super) async fn build_owned_table(
     )
     .await?;
 
+    if let Some(lock) = writer_lock {
+        table.retain_writer_lock(lock);
+    }
     let last_persistence_snapshot_lsn = table.get_persistence_snapshot_lsn();
 
     let commit_state = CommitState::new();
@@ -163,6 +172,7 @@ pub(super) async fn build_owned_table(
     let handler_replication_lsn_rx = table_replication_state.subscribe();
 
     let (event_sync_sender, event_sync_receiver) = create_table_event_syncer();
+    let writer_status = event_sync_sender.table_status_tx.clone();
     let read_state_manager = ReadStateManager::new(
         &table,
         replication_lsn_rx,
@@ -200,7 +210,7 @@ pub(super) async fn build_owned_table(
         slot_status_tx: None,
         initial_copy_lsn: None,
     };
-    Ok((table_resource, table_handler))
+    Ok((table_resource, table_handler, writer_status))
 }
 
 #[cfg(test)]

@@ -883,3 +883,334 @@ async fn physical_iceberg_atomic_failure_and_restart() {
         vec![(1, "a".repeat(10000)), (2, "sub".into())]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn physical_disconnect_during_iceberg_write_keeps_directory_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_fence_{}", uuid::Uuid::new_v4().simple());
+    resources.add_table(&name);
+    resources.add_slot(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(id int, v text);
+         SELECT pg_create_physical_replication_slot('{name}', true)"
+        ))
+        .await
+        .unwrap();
+    let mut mirror = open_mirror(&name, dir.path()).await;
+    let handler = mirror.resources().event_sender.clone();
+    let (started, release) = moonlink::test_hooks::pause_next_persistence(&name);
+    client
+        .batch_execute(&format!("INSERT INTO {name} VALUES (1,'first')"))
+        .await
+        .unwrap();
+    let first = next_commit(&mut mirror).await;
+    let writer = tokio::spawn(mirror.run_until(std::future::pending()));
+    timeout(Duration::from_secs(15), started)
+        .await
+        .unwrap()
+        .unwrap();
+    client
+        .batch_execute(&format!(
+        "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name='{name}'"
+    ))
+        .await
+        .unwrap();
+    let result = timeout(Duration::from_secs(10), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err());
+    timeout(Duration::from_secs(5), handler.closed())
+        .await
+        .unwrap();
+    // The event loop is gone. Only the detached persistence task owns the lock.
+    assert!(matches!(
+        PhysicalMirror::open_local(&database_url(), &name, table(&name), dir.path()).await,
+        Err(crate::pg_replicate::physical::PhysicalError::WriterBusy)
+    ));
+    client
+        .batch_execute(&format!("INSERT INTO {name} VALUES (2,'next')"))
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+    let mut recovered = timeout(Duration::from_secs(10), async {
+        loop {
+            match PhysicalMirror::open_local(&database_url(), &name, table(&name), dir.path()).await
+            {
+                Ok(m) => break m,
+                Err(crate::pg_replicate::physical::PhysicalError::WriterBusy) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(e) => panic!("reopen failed: {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(recovered.durable_lsn(), first);
+    assert!(next_commit(&mut recovered).await > first);
+    recovered.checkpoint().await.unwrap();
+    drop(recovered);
+    let final_mirror = open_mirror(&name, dir.path()).await;
+    assert_eq!(
+        persisted_rows(&final_mirror).await,
+        [(1, "first".into()), (2, "next".into())]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn physical_disconnected_reader_rejects_cached_and_waiting_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_reader_{}", uuid::Uuid::new_v4().simple());
+    resources.add_table(&name);
+    resources.add_slot(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(id int, v text); INSERT INTO {name} VALUES (1,'one');
+         SELECT pg_create_physical_replication_slot('{name}', true)"
+        ))
+        .await
+        .unwrap();
+    let mirror = open_mirror(&name, dir.path()).await;
+    let reader = mirror.reader();
+    let cached = reader.try_read(None).await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &cached,
+        &reader.try_read(None).await.unwrap()
+    ));
+    let waiting = reader.clone();
+    let blocked = tokio::spawn(async move { waiting.try_read(Some(u64::MAX - 1)).await });
+    let writer = tokio::spawn(mirror.run_until(std::future::pending()));
+    client
+        .batch_execute(&format!(
+        "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name='{name}'"
+    ))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_secs(10), writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(timeout(Duration::from_secs(2), blocked)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    for lsn in [None, Some(1)] {
+        assert!(reader.try_read(lsn).await.is_err());
+    }
+    let fresh = open_mirror(&name, dir.path()).await;
+    assert!(fresh.reader().try_read(None).await.is_ok());
+    assert!(reader.try_read(None).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn physical_running_xacts_reaps_orphans_and_preserves_prepared_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_orphan_{}", uuid::Uuid::new_v4().simple());
+    resources.add_table(&name);
+    resources.add_slot(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(id int, v text);
+         SELECT pg_create_physical_replication_slot('{name}', true)"
+        ))
+        .await
+        .unwrap();
+    let mirror = open_mirror(&name, dir.path()).await;
+    drop(mirror);
+    let path = dir.path().join("state/physical.sqlite");
+    // Model the persisted residue of a source crash with no corresponding
+    // ABORT. The real running-xacts WAL must prune it, not a reconnect alone.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("INSERT INTO pending VALUES(3,1,2,0,x'12',1)", [])
+        .unwrap();
+    drop(db);
+    let mut mirror = open_mirror(&name, dir.path()).await;
+    client
+        .batch_execute(&format!(
+            "BEGIN; INSERT INTO {name} VALUES(1,'prepared'); PREPARE TRANSACTION '{name}'"
+        ))
+        .await
+        .unwrap();
+    client.batch_execute("CHECKPOINT").await.unwrap();
+    client
+        .batch_execute(&format!("COMMIT PREPARED '{name}'"))
+        .await
+        .unwrap();
+    next_commit(&mut mirror).await;
+    mirror.checkpoint().await.unwrap();
+    drop(mirror);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM pending", [], |r| r.get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    let reopened = open_mirror(&name, dir.path()).await;
+    assert_eq!(persisted_rows(&reopened).await, [(1, "prepared".into())]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn physical_edge_values_roundtrip_through_iceberg() {
+    use crate::pg_replicate::physical::TemporalMode;
+    use arrow_array::{Array, ListArray, StringArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let dir = tempfile::tempdir().unwrap();
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_edge_{}", uuid::Uuid::new_v4().simple());
+    resources.add_table(&name);
+    resources.add_slot(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            r#"CREATE TABLE {name}(t time, d date, ts timestamp, tz timestamptz,
+            c "char", j jsonb, dates date[], clocks time[]);
+            SELECT pg_create_physical_replication_slot('{name}', true)"#
+        ))
+        .await
+        .unwrap();
+    let uri = database_url();
+    let open = || {
+        PhysicalMirror::open_local_with_temporal_mode(
+            &uri,
+            &name,
+            table(&name),
+            dir.path(),
+            TemporalMode::Text,
+        )
+    };
+    let mut mirror = open().await.unwrap();
+    client.batch_execute(&format!(
+        r#"INSERT INTO {name} VALUES ('24:00:00','infinity','-infinity','2000-01-01 00:00:00+03',
+        (-56)::"char", (repeat('[', 100) || '1.2300' || repeat(']', 100))::jsonb,
+        ARRAY['-infinity',NULL,'2000-02-29']::date[], ARRAY['24:00:00','00:00:00.000001']::time[])"#
+    )).await.unwrap();
+    let end = next_commit(&mut mirror).await;
+    mirror.checkpoint().await.unwrap();
+    drop(mirror);
+    timeout(Duration::from_secs(5), async {
+        while client
+            .query_one(
+                "SELECT active FROM pg_replication_slots WHERE slot_name=$1",
+                &[&name],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        PhysicalMirror::open_local(&uri, &name, table(&name), dir.path()).await,
+        Err(crate::pg_replicate::physical::PhysicalError::Invalid(
+            "source schema or temporal mode changed"
+        ))
+    ));
+    let reopened = open().await.unwrap();
+    assert_eq!(reopened.durable_lsn(), end);
+    let read = reopened.reader().try_read(Some(end)).await.unwrap();
+    let (files, ..) = moonlink::decode_read_state_for_testing(&read);
+    assert_eq!(files.len(), 1);
+    let mut rows =
+        ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&files[0]).unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+    let batch = rows.next().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert!(rows.next().is_none());
+    let value = |i| {
+        batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0)
+    };
+    assert_eq!(value(0), "24:00:00");
+    assert_eq!(value(1), "infinity");
+    assert_eq!(value(2), "-infinity");
+    assert_eq!(value(3), "1999-12-31 21:00:00+00");
+    assert_eq!(value(4), r"\310");
+    assert_eq!(
+        value(5),
+        format!("{}1.2300{}", "[".repeat(100), "]".repeat(100))
+    );
+    let list = |i| {
+        batch
+            .column(i)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .value(0)
+    };
+    let dates = list(6);
+    assert_eq!(
+        dates
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![Some("-infinity"), None, Some("2000-02-29")]
+    );
+    let clocks = list(7);
+    assert_eq!(
+        clocks
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![Some("24:00:00"), Some("00:00:00.000001")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn physical_native_temporals_reject_lossy_coercion() {
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_native_{}", uuid::Uuid::new_v4().simple());
+    resources.add_table(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(t time, d date, ts timestamp)"
+        ))
+        .await
+        .unwrap();
+    let mut stream = PhysicalStream::tail(&database_url()).await.unwrap();
+    let schema = stream.heap_schema(&table(&name)).await.unwrap();
+    for row in [
+        "'24:00:00',NULL,NULL",
+        "NULL,'-infinity',NULL",
+        "NULL,NULL,'infinity'",
+    ] {
+        client
+            .batch_execute(&format!("INSERT INTO {name} VALUES ({row})"))
+            .await
+            .unwrap();
+        let record = read_heap(&mut stream, schema.relation().relfilenode).await;
+        assert!(schema
+            .decode(&record)
+            .unwrap_err()
+            .to_string()
+            .contains("--temporal-text"));
+    }
+}

@@ -2,7 +2,7 @@
 use futures::FutureExt;
 use moonlink_connectors::pg_replicate::{
     clients::postgres::ReplicationClientError,
-    physical::{PhysicalError, PhysicalMirror},
+    physical::{PhysicalError, PhysicalMirror, TemporalMode},
     table::TableName,
 };
 use std::{
@@ -53,8 +53,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_ansi(false)
         .init();
     let args: Vec<_> = env::args().skip(1).collect();
-    let [source, slot, directory] = args.as_slice() else {
-        return Err("usage: moonlink-physical SCHEMA.TABLE PHYSICAL_SLOT MIRROR_DIRECTORY (set DATABASE_URL)".into());
+    let (temporal, args) = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--temporal-text" => (TemporalMode::Text, rest),
+        args => (TemporalMode::Native, args),
+    };
+    let [source, slot, directory] = args else {
+        return Err("usage: moonlink-physical [--temporal-text] SCHEMA.TABLE PHYSICAL_SLOT MIRROR_DIRECTORY (set DATABASE_URL)".into());
     };
     let (schema, name) = TableName::parse_schema_name(source)?;
     let table = TableName { schema, name };
@@ -62,13 +66,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A connection error can race the final checkpoint after a signal.
     let stop = shutdown().shared();
     let mut delay = 1;
+    let mut reconnecting = false;
     loop {
         let began = Instant::now();
-        let result = match PhysicalMirror::open_local(
+        let result = match PhysicalMirror::open_local_with_temporal_mode(
             &uri,
             slot,
             table.clone(),
             Path::new(directory),
+            temporal,
         )
         .await
         {
@@ -83,11 +89,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Iceberg flush LSN {}", PgLsn::from(lsn));
                 return Ok(());
             }
-            Err(e) if transient(&e) => {
+            // A detached Iceberg flush may be finishing after a disconnect.
+            // Only retry lock contention for a reconnect, not a second CLI.
+            Err(e) if transient(&e) || (reconnecting && matches!(e, PhysicalError::WriterBusy)) => {
+                reconnecting = true;
                 if began.elapsed() >= Duration::from_secs(60) {
                     delay = 1;
                 }
-                eprintln!("PostgreSQL connection lost ({e}). Retrying in {delay}s.");
+                eprintln!("Physical replication interrupted ({e}). Retrying in {delay}s.");
                 tokio::select! {
                     _ = stop.clone() => return Ok(()),
                     _ = tokio::time::sleep(Duration::from_secs(delay)) => (),

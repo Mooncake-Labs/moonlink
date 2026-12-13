@@ -1,5 +1,6 @@
 //! On-disk PostgreSQL datums use native byte order and heap alignment.
 //! These are not the network encodings accepted by postgres_types::FromSql.
+mod temporal;
 use super::{
     jsonb, toast, word, HeapSchema, Invalid, Kind, PhysicalError, Result, TableRow, Toast, Type,
 };
@@ -163,25 +164,40 @@ impl HeapSchema {
             Type::BYTEA => Cell::Bytes(b.to_vec()),
             Type::TEXT | Type::VARCHAR => Cell::String(text(b)?.to_owned()),
             Type::BPCHAR => Cell::String(text(b)?.trim_end_matches(' ').to_owned()),
-            Type::CHAR | Type::NAME => {
-                Cell::String(text(b.split(|c| *c == 0).next().unwrap())?.to_owned())
+            Type::CHAR => {
+                let [byte] = fixed(b)?;
+                Cell::String(match byte {
+                    0 => String::new(),
+                    1..=127 => char::from(byte).to_string(),
+                    // Match PostgreSQL's octal output for high-bit internal
+                    // "char" values. These bytes are not individual UTF-8 characters.
+                    _ => format!("\\{byte:03o}"),
+                })
             }
+            Type::NAME => Cell::String(text(b.split(|c| *c == 0).next().unwrap())?.to_owned()),
             Type::UUID => Cell::Uuid(Uuid::from_bytes(fixed(b)?)),
             Type::NUMERIC => Cell::Numeric(PgNumeric::Value(decimal(b)?)),
             Type::JSON => Cell::Json(text(b)?.to_owned()),
             Type::JSONB => Cell::Json(jsonb::render(b)?),
+            Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ if self.temporal_text => {
+                Cell::String(temporal::format(typ, b)?)
+            }
             Type::DATE => {
                 let days = i32::from_le_bytes(fixed(b)?) as i64;
                 Cell::Date(
                     EPOCH
                         .checked_add_signed(TimeDelta::days(days))
-                        .ok_or(Invalid("date out of range"))?,
+                        .ok_or(Invalid(
+                            "date out of native range, bootstrap with --temporal-text",
+                        ))?,
                 )
             }
             Type::TIME => {
                 let us = i64::from_le_bytes(fixed(b)?);
                 if !(0..86_400_000_000).contains(&us) {
-                    return Err(Invalid("time out of range"));
+                    return Err(Invalid(
+                        "time out of native range, bootstrap with --temporal-text",
+                    ));
                 }
                 Cell::Time(
                     NaiveTime::from_num_seconds_from_midnight_opt(
@@ -196,7 +212,9 @@ impl HeapSchema {
                 let dt = EPOCH
                     .and_time(NaiveTime::MIN)
                     .checked_add_signed(TimeDelta::microseconds(us))
-                    .ok_or(Invalid("timestamp out of range"))?;
+                    .ok_or(Invalid(
+                        "timestamp out of native range, bootstrap with --temporal-text",
+                    ))?;
                 if *typ == Type::TIMESTAMP {
                     Cell::TimeStamp(dt)
                 } else {
@@ -308,6 +326,9 @@ impl HeapSchema {
             Type::FLOAT8 => collect_cells!(F64),
             Type::NUMERIC => collect_cells!(Numeric),
             Type::OID => collect_cells!(U32),
+            Type::DATE | Type::TIME | Type::TIMESTAMP | Type::TIMESTAMPTZ if self.temporal_text => {
+                collect_cells!(String)
+            }
             Type::DATE => collect_cells!(Date),
             Type::TIME => collect_cells!(Time),
             Type::TIMESTAMP => collect_cells!(TimeStamp),

@@ -222,6 +222,8 @@ impl TableManager for IcebergTableManager {
         snapshot_payload: PersistenceSnapshotPayload,
         file_params: PersistenceFileParams,
     ) -> Result<PersistenceResult> {
+        #[cfg(feature = "test-utils")]
+        crate::test_hooks::wait_at_persistence_gate(&self.config.table_name).await;
         let backup = self.backup_sync_state();
         match self
             .sync_snapshot_and_evolve_schema(snapshot_payload, file_params)

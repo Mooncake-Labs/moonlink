@@ -35,6 +35,16 @@ impl ReorderBuffer {
         self.pending.is_empty()
     }
 
+    fn discard_abandoned(&mut self, oldest: u32) {
+        self.pending.retain(|&xid, records| {
+            if precedes(xid, oldest) {
+                self.bytes -= records.iter().map(WalRecord::retained_bytes).sum::<usize>();
+                return false;
+            }
+            true
+        });
+    }
+
     pub fn push(
         &mut self,
         schema: &HeapSchema,
@@ -51,6 +61,10 @@ impl ReorderBuffer {
             record.detach()?;
             self.bytes += bytes;
             self.pending.entry(record.xid).or_default().push(record);
+            return Ok(None);
+        }
+        if let Some(oldest) = oldest_running(&record)? {
+            self.discard_abandoned(oldest);
             return Ok(None);
         }
         let Some(outcome) = finish(&record, schema)? else {
@@ -86,6 +100,38 @@ impl ReorderBuffer {
             records,
         }))
     }
+}
+
+// Match PostgreSQL TransactionIdPrecedes for normal transaction IDs. A
+// source crash can leave heap WAL with no ABORT. XLOG_RUNNING_XACTS gives a
+// safe lower bound even with prepared transactions or subxid overflow. Never
+// infer an abort from absence in the snapshot's (possibly partial) XID array.
+pub(super) fn precedes(xid: u32, oldest: u32) -> bool {
+    (xid.wrapping_sub(oldest) as i32) < 0
+}
+
+pub(super) fn oldest_running(record: &WalRecord) -> Result<Option<u32>> {
+    if record.rmid != 8 || record.info & 0xf0 != 0x10 {
+        return Ok(None);
+    }
+    // storage/standbydefs.h: xl_running_xacts on supported server layouts.
+    let mut data = &record.main_data[..];
+    let mut header = take(&mut data, 24)?;
+    let count = header.get_u32_le() as usize;
+    let subcount = header.get_u32_le() as usize;
+    let overflow = header.get_u8();
+    header.advance(3);
+    let next = header.get_u32_le();
+    let oldest = header.get_u32_le();
+    if overflow > 1
+        || oldest < 3
+        || next < 3
+        || precedes(next, oldest)
+        || count.checked_add(subcount).and_then(|n| n.checked_mul(4)) != Some(data.len())
+    {
+        return Err(Invalid("invalid running transaction snapshot"));
+    }
+    Ok(Some(oldest))
 }
 
 pub(super) fn finish<'a>(
@@ -218,6 +264,33 @@ mod tests {
         database: 10,
         relfilenode: 21,
     };
+
+    #[test]
+    fn running_xacts_expires_abandoned_records_across_wraparound() {
+        let mut snapshot = transaction(0x10, &[]);
+        snapshot.rmid = 8;
+        snapshot.main_data = [1u32, 0, 1, 13, 8, 12, 8]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+            .into();
+        let oldest = oldest_running(&snapshot).unwrap().unwrap();
+        assert_eq!(oldest, 8);
+        let mut buffer = ReorderBuffer::new(4096);
+        let bytes = snapshot.retained_bytes();
+        for xid in [u32::MAX, 7, 8, 10] {
+            buffer.pending.insert(xid, vec![snapshot.clone()]);
+            buffer.bytes += bytes;
+        }
+        buffer.discard_abandoned(oldest);
+        assert_eq!(buffer.bytes, 2 * bytes);
+        assert!(buffer.pending.contains_key(&8) && buffer.pending.contains_key(&10));
+        assert!(!precedes(3, u32::MAX));
+        snapshot.main_data.truncate(24);
+        assert!(oldest_running(&snapshot).is_err());
+        snapshot.main_data = Bytes::from_static(&[0; 24]);
+        assert!(oldest_running(&snapshot).is_err());
+    }
 
     #[test]
     fn commit_and_abort_decode_nested_xids() {

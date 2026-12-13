@@ -90,11 +90,19 @@ cargo test --locked -p moonlink_connectors --lib --features physical-integration
 
 The suite compares native values with COPY output and reads back the persisted Iceberg table after reopening the mirror. It checks Parquet rows with deletion vectors applied, commit ordering, rollback, savepoints, updates, external TOAST, supported page compression methods and failure midway through a streamed transaction. Recovery tests cover both an acknowledged open transaction and a crash after Iceberg publication but before the state commit.
 
+Regression coverage also checks the following cases.
+
+- Feed a running-transaction WAL snapshot through the persisted reorder buffer with an abandoned entry and a live prepared transaction. Verify pruning on reopen, and test XID reuse and wraparound in the unit suite.
+- Block an actual Iceberg snapshot, terminate the WAL sender, and check that a second writer cannot enter until publication finishes. Replay and compare all rows after reopening.
+- Prime the live reader cache, disconnect the WAL sender, and verify both cached and waiting reads fail. A replacement reader must work while the old one remains invalid.
+- Read deeply nested JSONB, high-bit internal character bytes, infinity, end-of-day and temporal arrays back from Parquet. Check that native mode rejects lossy conversions and that a restart cannot silently change the mapping.
+
 #### Buffered read freshness
 
 ```sh
 scripts/test-physical.sh --freshness 17
 PHYSICAL_FRESHNESS_WRITERS=8 scripts/test-physical.sh --freshness 17
+PHYSICAL_FRESHNESS_WRITERS=16 scripts/test-physical.sh --freshness 17
 ```
 
 This release test runs the physical mirror and a live union reader in one process against a disposable primary. Each writer commits 200 individual inserts at 100 ms intervals. The reader polls the latest read state every 2 ms, scans each new state and checks the values. Timing starts when PostgreSQL acknowledges a commit and ends when a scan has returned its row. This includes read materialization and scanning. The test reports p50, p95, p99, maximum and the number of commits returned within 200 ms. It fails if p99 exceeds 200 ms, a row disappears or duplicates, or no row is readable before the first Iceberg flush.

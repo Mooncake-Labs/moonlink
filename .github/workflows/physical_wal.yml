@@ -6,6 +6,10 @@ on:
     paths:
       - 'src/moonlink_connectors/**'
       - 'src/moonlink/src/storage/mooncake_table/data_batches.rs'
+      - 'src/moonlink/src/storage/mooncake_table.rs'
+      - 'src/moonlink/src/storage/mooncake_table/task_notifier.rs'
+      - 'src/moonlink/src/storage/table/iceberg/iceberg_table_manager.rs'
+      - 'src/moonlink/src/test_hooks.rs'
       - 'src/moonlink/src/table_handler.rs'
       - 'src/moonlink/src/table_handler/errored_state_tests.rs'
       - 'src/moonlink/src/table_notify.rs'

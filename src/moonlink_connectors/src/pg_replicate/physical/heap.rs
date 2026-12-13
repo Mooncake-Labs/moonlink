@@ -38,6 +38,7 @@ pub struct HeapSchema {
     pub(super) toast: Option<(u32, Relation)>,
     pub(super) table: TableSchema,
     pub(super) arrow: arrow_schema::Schema,
+    temporal_text: bool,
     layouts: HashMap<u32, (i16, usize)>,
     labels: HashMap<u32, (u32, String)>,
 }
@@ -161,6 +162,7 @@ impl HeapSchema {
             }),
             table,
             arrow,
+            temporal_text: false,
             layouts,
             labels,
         })
@@ -168,6 +170,26 @@ impl HeapSchema {
 }
 
 impl HeapSchema {
+    /// Map date, time and timestamp values, including nested ones, to
+    /// strings. This preserves values outside the native Iceberg types.
+    pub fn with_temporal_text(mut self) -> Self {
+        use arrow_schema::{DataType, FieldRef};
+        fn mapped(field: &FieldRef) -> FieldRef {
+            let ty = match field.data_type() {
+                DataType::Date32 | DataType::Time64(_) | DataType::Timestamp(_, _) => {
+                    DataType::Utf8
+                }
+                DataType::List(item) => DataType::List(mapped(item)),
+                DataType::Struct(fields) => DataType::Struct(fields.iter().map(mapped).collect()),
+                _ => return field.clone(),
+            };
+            field.as_ref().clone().with_data_type(ty).into()
+        }
+        self.arrow.fields = self.arrow.fields.iter().map(mapped).collect();
+        self.temporal_text = true;
+        self
+    }
+
     pub fn relation(&self) -> Relation {
         self.relation
     }

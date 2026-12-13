@@ -62,6 +62,8 @@ impl Worker {
                         pack(&record.raw).as_ref(),
                         record.raw.len()
                     ])?;
+            } else if let Some(oldest) = reorder::oldest_running(record)? {
+                self.store.discard_abandoned(oldest)?;
             } else if let Some(tx) = reorder::finish(record, &self.schema)? {
                 if self.complete(tx, record)? {
                     self.checkpoint.applied = record.end_lsn;

@@ -6,7 +6,7 @@ pub use heap::{HeapChange, HeapSchema};
 mod mirror;
 mod record;
 mod reorder;
-pub use mirror::PhysicalMirror;
+pub use mirror::{PhysicalMirror, TemporalMode};
 pub use reorder::{CommittedTransaction, ReorderBuffer};
 
 use super::clients::postgres::{build_tls_connector, ReplicationClientError};
@@ -29,6 +29,8 @@ use tokio_postgres::{
 
 #[derive(Debug, Error)]
 pub enum PhysicalError {
+    #[error("physical mirror directory already in use")]
+    WriterBusy,
     #[error(transparent)]
     Sink(#[from] crate::Error),
     #[error(transparent)]

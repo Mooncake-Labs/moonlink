@@ -25,7 +25,7 @@ pub(super) struct Checkpoint {
 pub(super) struct Store {
     pub db: Connection,
     // Keep the lock through cancellation of a blocking worker.
-    _lock: File,
+    pub(super) writer_lock: Arc<File>,
 }
 
 impl Store {
@@ -36,9 +36,10 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(dir.join("writer.lock"))?;
-        writer_lock
-            .try_lock()
-            .map_err(|_| Invalid("physical mirror directory already in use"))?;
+        writer_lock.try_lock().map_err(|err| match err {
+            std::fs::TryLockError::WouldBlock => super::super::PhysicalError::WriterBusy,
+            std::fs::TryLockError::Error(err) => err.into(),
+        })?;
         let path = dir.join("physical.sqlite");
         let db = Connection::open(&path)?;
         // Full-page WAL can exceed 8 KiB. Store blobs in leaf pages instead
@@ -73,7 +74,7 @@ impl Store {
         )?;
         let store = Self {
             db,
-            _lock: writer_lock,
+            writer_lock: Arc::new(writer_lock),
         };
         let checkpoint = if version == 0 {
             store.import_legacy(dir)?
@@ -90,6 +91,22 @@ impl Store {
             Some(decode(&bytes)?)
         };
         Ok((store, checkpoint))
+    }
+
+    // Use the pending_by_xid index, including when the half-open range of
+    // older normal XIDs straddles zero. This runs inside the WAL transaction
+    // (and the read-ahead savepoint), together with the decoder position.
+    pub fn discard_abandoned(&self, oldest: u32) -> Result<()> {
+        let start = oldest.wrapping_sub(1 << 31);
+        let sql = if start < oldest {
+            "DELETE FROM pending WHERE xid >= ?1 AND xid < ?2"
+        } else {
+            "DELETE FROM pending WHERE xid >= ?1 OR xid < ?2"
+        };
+        self.db
+            .prepare_cached(sql)?
+            .execute(params![start, oldest])?;
+        Ok(())
     }
 
     pub fn save(&self, checkpoint: &Checkpoint) -> Result<()> {
@@ -331,6 +348,48 @@ mod tests {
             major: 17,
             seed_pending: false,
         }
+    }
+
+    #[test]
+    fn abandoned_heap_and_toast_are_gone_before_xid_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(dir.path()).unwrap();
+        for (lsn, xid) in [7, 7, 8, 10, u32::MAX].into_iter().enumerate() {
+            store
+                .db
+                .execute(
+                    "INSERT INTO pending VALUES(?1,?2,800,?3,x'12',1)",
+                    params![xid, lsn, lsn == 1],
+                )
+                .unwrap();
+        }
+        store.save(&checkpoint()).unwrap();
+        store.discard_abandoned(8).unwrap();
+        store.save(&checkpoint()).unwrap();
+        drop(store);
+        let (store, _) = Store::open(dir.path()).unwrap();
+        store
+            .db
+            .execute("INSERT INTO pending VALUES(7,55,900,0,x'55',1)", [])
+            .unwrap();
+        let remaining = store
+            .db
+            .prepare("SELECT xid,lsn FROM pending ORDER BY xid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(remaining, [(7, 55), (8, 2), (10, 3)]);
+        // The opposite half of the circular ordering must retain post-wrap IDs.
+        store.discard_abandoned(u32::MAX).unwrap();
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT COUNT(*) FROM pending", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            3
+        );
     }
 
     #[test]

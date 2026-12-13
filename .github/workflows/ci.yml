@@ -585,6 +585,7 @@ jobs:
           # Physical walsenders need a separate replication rule in the disposable CI cluster.
           docker exec -u postgres postgres sh -c 'echo "host replication postgres samenet scram-sha-256" >> "$PGDATA/pg_hba.conf"'
           PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c "ALTER SYSTEM SET wal_level = 'logical';"
+          PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c "ALTER SYSTEM SET max_prepared_transactions = 10;"
           PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c "SELECT pg_reload_conf();"
 
       - name: Restart PostgreSQL to apply wal_level

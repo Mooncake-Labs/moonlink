@@ -751,6 +751,12 @@ pub(crate) fn clamp_commit_lsn(lsn: u64, commit_lsn_baseline: u64) -> u64 {
 }
 
 impl MooncakeTable {
+    /// Keep a standalone writer's directory reservation through cancellation
+    /// of the handler and completion of any outstanding persistence tasks.
+    pub fn retain_writer_lock(&mut self, lock: Arc<std::fs::File>) {
+        self.in_flight_tasks.writer_lock = Some(lock);
+    }
+
     /// foreground functions
     ///
     /// TODO(hjiang): Provide a struct to hold all parameters.

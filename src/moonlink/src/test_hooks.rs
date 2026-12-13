@@ -55,3 +55,40 @@ pub(crate) fn take_injected_persistence_failure() -> Option<crate::Error> {
         ))
     })
 }
+
+// Only used by serialized integration tests. Dropping the release sender
+// unblocks the writer even if the test unwinds.
+#[cfg(feature = "test-utils")]
+type PersistenceGate = (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+#[cfg(feature = "test-utils")]
+static PERSISTENCE_GATE: std::sync::Mutex<Option<PersistenceGate>> = std::sync::Mutex::new(None);
+
+/// Pause the specified table's next detached write inside sync_snapshot.
+#[cfg(feature = "test-utils")]
+pub fn pause_next_persistence(
+    table: &str,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (started, wait) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    *PERSISTENCE_GATE.lock().unwrap() = Some((table.to_owned(), started, resume));
+    (wait, release)
+}
+
+#[cfg(feature = "test-utils")]
+pub(crate) async fn wait_at_persistence_gate(table: &str) {
+    let gate = PERSISTENCE_GATE
+        .lock()
+        .unwrap()
+        .take_if(|(name, _, _)| name == table);
+    if let Some((_, started, resume)) = gate {
+        let _ = started.send(());
+        let _ = resume.await;
+    }
+}
