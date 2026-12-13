@@ -255,3 +255,131 @@ async fn crash_replay_and_verify_iceberg() {
         PgLsn::from(mirror.durable_lsn())
     );
 }
+
+/// Time the first successful union scan of each value while the ordinary
+/// mirror loop is running, including its five-second persistence checkpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL instance"]
+async fn commit_to_buffered_read() {
+    use std::sync::Arc;
+    use tokio::time::{interval, timeout, MissedTickBehavior};
+
+    assert_eq!(env::var("MOONLINK_DISPOSABLE_STRESS").as_deref(), Ok("1"));
+    let writers: usize = env::var("PHYSICAL_FRESHNESS_WRITERS")
+        .unwrap_or_else(|_| "1".into())
+        .parse()
+        .unwrap();
+    assert!((1..=16).contains(&writers));
+    const WRITES: usize = 200;
+    let count = WRITES * writers;
+    let root = tempfile::tempdir().unwrap();
+    let client = connect().await;
+    client
+        .batch_execute(
+            "CREATE TABLE fresh (id int PRIMARY KEY, v text NOT NULL);
+         SELECT pg_create_physical_replication_slot('fresh_slot', true)",
+        )
+        .await
+        .unwrap();
+    let mirror = PhysicalMirror::open_local(
+        &env::var("DATABASE_URL").unwrap(),
+        "fresh_slot",
+        TableName {
+            schema: "public".into(),
+            name: "fresh".into(),
+        },
+        root.path(),
+    )
+    .await
+    .unwrap();
+    let reader = mirror.reader();
+    let flush = mirror.resources().table_event_manager.subscribe_flush_lsn();
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let run = mirror.run_until(async {
+        let _ = done.await;
+    });
+    let exercise = async {
+        let mut clients = Vec::new();
+        for _ in 0..writers {
+            clients.push(connect().await);
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for (worker, client) in clients.into_iter().enumerate() {
+            jobs.spawn(async move {
+                let mut committed = Vec::with_capacity(WRITES);
+                let mut pace = interval(Duration::from_millis(100));
+                pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                for n in 0..WRITES {
+                    pace.tick().await;
+                    let id = (worker * WRITES + n) as i32;
+                    client
+                        .batch_execute(&format!(
+                            "BEGIN; INSERT INTO fresh VALUES({id},'value-{id}'); COMMIT"
+                        ))
+                        .await
+                        .unwrap();
+                    committed.push((id as usize, Instant::now()));
+                }
+                committed
+            });
+        }
+        let mut observed = vec![None; count];
+        let mut previous = None;
+        let mut before_first_flush = 0;
+        loop {
+            let read = reader.try_read(None).await.unwrap();
+            if previous.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &read)) {
+                let mut present = vec![false; count];
+                common::visit_read(&read, |id, value| {
+                    assert_eq!(value, format!("value-{id}"));
+                    assert!(
+                        !std::mem::replace(&mut present[id as usize], true),
+                        "duplicate {id}"
+                    );
+                });
+                let returned = Instant::now();
+                let unflushed = *flush.borrow() == 0;
+                for (first, found) in observed.iter_mut().zip(&present) {
+                    if *found && first.is_none() {
+                        *first = Some(returned);
+                        before_first_flush += usize::from(unflushed);
+                    }
+                    assert!(first.is_none() || *found, "committed row disappeared");
+                }
+                if present.iter().all(|found| *found) {
+                    break;
+                }
+                previous = Some(read);
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            before_first_flush > 0,
+            "no rows returned before the first Iceberg flush"
+        );
+        let mut latencies = Vec::with_capacity(count);
+        while let Some(job) = jobs.join_next().await {
+            for (id, commit) in job.unwrap() {
+                let elapsed = observed[id].unwrap().saturating_duration_since(commit);
+                latencies.push(elapsed);
+            }
+        }
+        assert_eq!(latencies.len(), count);
+        latencies.sort_unstable();
+        let percentile = |p: usize| latencies[(count * p).div_ceil(100) - 1];
+        let within = latencies
+            .iter()
+            .filter(|&&t| t <= Duration::from_millis(200))
+            .count();
+        eprintln!("Commit to union read, {writers} writers, {count} commits, {within} within 200 ms, {before_first_flush} before first Iceberg flush. p50 {:?}, p95 {:?}, p99 {:?}, max {:?}", percentile(50),percentile(95),percentile(99),latencies.last().unwrap());
+        stop.send(()).unwrap();
+        percentile(99)
+    };
+    let (result, p99) = timeout(Duration::from_secs(60), async {
+        tokio::join!(run, exercise)
+    })
+    .await
+    .expect("timed out waiting for buffered reads");
+    result.unwrap();
+    assert!(p99 <= Duration::from_millis(200), "p99 exceeded 200 ms");
+}

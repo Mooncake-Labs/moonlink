@@ -98,10 +98,18 @@ The initial copy briefly blocks writers with a `SHARE` lock while a second conne
 
 [PhysicalMirror](src/moonlink_connectors/src/pg_replicate/physical/mirror.rs) writes Iceberg v3 data under `events-mirror/warehouse/public/events`. Its [disk-backed reorder buffer](src/moonlink_connectors/src/pg_replicate/physical/mirror/worker.rs) collects heap and TOAST records by transaction ID. It discards aborted changes, merges committed savepoints in WAL order and uses saved tuple locations to reconstruct updates and deletes. Large commits go through Moonlink's streamed transaction writer. A failed decode stops the mirror before publication of that transaction.
 
+#### Reading committed changes before Iceberg publication
+
+Embedded callers can take a live reader with `let reader = mirror.reader();` before starting `mirror.run_until(...)`. While that mirror runs, `reader.try_read(None).await` returns the latest union read state. Use `reader.try_read(Some(lsn)).await` to wait for coverage of a PostgreSQL WAL position. Keep the returned state alive for the scan and obtain a new reader when the mirror reconnects.
+
+The physical mirror checks for buffered changes every 40 ms. A scan combines committed buffered rows with existing files and applies deletions. Pending transactions stay private until PostgreSQL commits them. The [freshness test](TESTING.md#buffered-read-freshness) targets 200 ms at p99 from PostgreSQL commit acknowledgement to a scan returning the row. WAL lag, large transactions, slow storage and query cost affect that latency.
+
+This interface is in-process. The standalone CLI publishes Iceberg files and does not expose a Moonlink service socket. Direct Iceberg readers see published snapshots.
+
 #### Operation and recovery
 
 - Use a private directory on persistent local storage with file locking. Keep the entire directory together, including `state/physical.sqlite` and its sidecar files. The process holds an exclusive writer lock. On first use it can import a previous `heap.v1` checkpoint. After migration that file becomes stale.
-- Every five seconds when WAL has advanced, Moonlink waits for the Iceberg flush, commits the heap index, TOAST chunks, pending transactions and WAL position in SQLite, then acknowledges the slot. An open transaction can survive an acknowledgement without becoming visible. If Iceberg is ahead after a crash, replay rebuilds local state and skips previously published commits.
+- Every five seconds when WAL has advanced, Moonlink requests an Iceberg checkpoint. While publication is in progress, it can process more WAL for live reads, up to an 8 MiB budget plus one decoder batch. Only the checkpoint boundary is saved to SQLite and acknowledged to PostgreSQL after the Iceberg flush. The mirror rebuilds newer working state without sending rows twice. An open transaction can survive an acknowledgement without becoming visible. If Iceberg is ahead after a crash, replay rebuilds local state and skips previously published commits.
 - Ctrl-C and SIGTERM request a final checkpoint. The CLI retries transient PostgreSQL connection failures with exponential backoff from 1 to 30 seconds. Restart with the same source, slot and directory. Stop the process before taking a consistent copy. A backup older than the retained WAL requires a fresh bootstrap with a new slot and directory.
 - Monitor free space on both systems. The CLI logs `restart_lsn`, `iceberg_lsn` and checkpoint duration. The two positions can differ during open transactions or unrelated cluster activity. Track `pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)` in `pg_replication_slots` for the dedicated slot. A stopped or lagging mirror can fill the primary's disk. Drop the slot when retiring the mirror.
 

@@ -152,6 +152,9 @@ const PRODUCER_ENDED_STATUS_WAIT: std::time::Duration = std::time::Duration::fro
 #[cfg(test)]
 const PRODUCER_ENDED_STATUS_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Clones share the snapshot, cache and live-read tracking. Each handle
+/// observes the same writer without holding its event loop or channel open.
+#[derive(Clone)]
 pub struct ReadStateManager {
     cache: Arc<RwLock<CachedRead>>,
     snapshot_seq: Arc<AtomicU64>,

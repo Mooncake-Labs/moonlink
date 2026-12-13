@@ -42,10 +42,10 @@ impl Worker {
         Ok(())
     }
 
-    pub fn process(&mut self, records: Vec<WalRecord>) -> Result<Option<u64>> {
+    pub fn process(&mut self, records: &[WalRecord]) -> Result<Option<u64>> {
         let mut delivered = None;
         for record in records {
-            if self.schema.matches(&record) {
+            if self.schema.matches(record) {
                 if record.xid < 3 {
                     return Err(Invalid("heap change without transaction ID"));
                 }
@@ -58,12 +58,12 @@ impl Worker {
                         record.xid,
                         record.start_lsn as i64,
                         record.end_lsn as i64,
-                        self.schema.is_toast(&record),
+                        self.schema.is_toast(record),
                         pack(&record.raw).as_ref(),
                         record.raw.len()
                     ])?;
-            } else if let Some(tx) = reorder::finish(&record, &self.schema)? {
-                if self.complete(tx, &record)? {
+            } else if let Some(tx) = reorder::finish(record, &self.schema)? {
+                if self.complete(tx, record)? {
                     self.checkpoint.applied = record.end_lsn;
                     if record.end_lsn > self.replay_through {
                         delivered = Some(record.end_lsn);
@@ -72,6 +72,10 @@ impl Worker {
             }
             self.checkpoint.position.lsn = record.end_lsn;
         }
+        // An LSN-fenced read can target an unrelated commit or an open
+        // transaction. Once we have processed the batch, all visible changes
+        // through this boundary are queued. This never acknowledges the slot.
+        self.replication.mark(self.checkpoint.position.lsn);
         Ok(delivered)
     }
 
@@ -196,6 +200,65 @@ impl Worker {
             remove.execute([xid])?;
         }
         Ok(changed)
+    }
+}
+
+/// Keep publishing commits while Iceberg writes an earlier snapshot.
+/// A SQLite savepoint separates the corresponding local state from changes
+/// after that boundary. Only one flush can be in progress at a time.
+#[derive(Default)]
+pub(super) struct ReadAhead {
+    records: Vec<WalRecord>,
+    bytes: usize,
+}
+
+impl ReadAhead {
+    pub fn has_capacity(&self) -> bool {
+        // Allow at most one additional decoder batch past this budget.
+        self.bytes < 8 << 20
+    }
+
+    pub fn push(&mut self, worker: &mut Worker, batch: Vec<WalRecord>) -> Result<()> {
+        if self.records.is_empty() {
+            worker.store.db.execute_batch("SAVEPOINT live_reads")?;
+        }
+        worker.process(&batch)?;
+        self.bytes += batch.iter().map(WalRecord::retained_bytes).sum::<usize>();
+        self.records.extend(batch);
+        Ok(())
+    }
+
+    pub fn save(self, worker: &mut Worker, boundary: WalPosition, applied: u64) -> Result<()> {
+        if self.records.is_empty() {
+            if worker.checkpoint.position != boundary || worker.checkpoint.applied != applied {
+                return Err(Invalid("incomplete WAL batch"));
+            }
+            return worker.store.save(&worker.checkpoint);
+        }
+
+        let latest = worker.checkpoint.position;
+        let last_commit = worker.checkpoint.applied;
+        worker
+            .store
+            .db
+            .execute_batch("ROLLBACK TO live_reads; RELEASE live_reads")?;
+        worker.checkpoint.position = boundary;
+        worker.checkpoint.applied = applied;
+        worker.store.save(&worker.checkpoint)?;
+
+        // Rebuild only the working index. These records have already been
+        // delivered to the live table. If we crash, PostgreSQL still has them.
+        let floor = worker.replay_through;
+        worker.replay_through = floor.max(last_commit);
+        let result = worker.process(&self.records);
+        worker.replay_through = floor;
+        if result?.is_some()
+            || worker.checkpoint.position != latest
+            || worker.checkpoint.applied != last_commit
+        {
+            return Err(Invalid("inconsistent physical read-ahead replay"));
+        }
+        Ok(())
     }
 }
 

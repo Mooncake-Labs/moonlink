@@ -267,8 +267,16 @@ impl PhysicalStream {
     /// Confirm that all records through the current position have been persisted.
     /// This allows PostgreSQL to recycle WAL. No apply/replay progress is claimed.
     pub async fn acknowledge(&mut self) -> Result<()> {
-        self.status(self.position.lsn).await?;
-        self.flushed = self.position.lsn;
+        self.acknowledge_through(self.position.lsn).await
+    }
+
+    // A live reader may have advanced beyond the last durable checkpoint.
+    async fn acknowledge_through(&mut self, lsn: u64) -> Result<()> {
+        if lsn < self.flushed || lsn > self.position.lsn {
+            return Err(PhysicalError::Invalid("invalid physical acknowledgement"));
+        }
+        self.status(lsn).await?;
+        self.flushed = lsn;
         Ok(())
     }
 

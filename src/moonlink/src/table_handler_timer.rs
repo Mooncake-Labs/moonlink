@@ -13,8 +13,16 @@ pub struct TableHandlerTimer {
 
 /// Util function to create table handler timers, with default config.
 pub fn create_table_handler_timers() -> TableHandlerTimer {
-    TableHandlerTimer {
-        mooncake_snapshot_timer: Box::new(TokioTicker::new(Duration::from_millis(500))),
-        force_snapshot_timer: Box::new(TokioTicker::new(Duration::from_secs(300))),
+    TableHandlerTimer::with_snapshot_interval(Duration::from_millis(500))
+}
+
+impl TableHandlerTimer {
+    /// Schedule publication of committed changes for live union reads.
+    /// The forced Iceberg persistence interval is independent.
+    pub fn with_snapshot_interval(interval: Duration) -> Self {
+        Self {
+            mooncake_snapshot_timer: Box::new(TokioTicker::new(interval)),
+            force_snapshot_timer: Box::new(TokioTicker::new(Duration::from_secs(300))),
+        }
     }
 }

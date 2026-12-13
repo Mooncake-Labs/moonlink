@@ -12,7 +12,12 @@ pub async fn visit_rows(mirror: &PhysicalMirror, mut visit: impl FnMut(i32, &str
         .try_read(Some(mirror.durable_lsn()))
         .await
         .unwrap();
-    let (paths, puffins, vectors, positions) = moonlink::decode_read_state_for_testing(&read);
+    visit_read(&read, &mut visit);
+}
+
+/// Also covers temporary Parquet files materialized from the live buffer.
+pub fn visit_read(read: &moonlink::ReadState, mut visit: impl FnMut(i32, &str)) {
+    let (paths, puffins, vectors, positions) = moonlink::decode_read_state_for_testing(read);
     let mut deleted: HashSet<_> = positions
         .iter()
         .map(|d| (d.data_file_number, d.data_file_row_number))

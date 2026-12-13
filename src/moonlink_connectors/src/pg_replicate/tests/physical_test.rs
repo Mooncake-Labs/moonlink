@@ -394,6 +394,90 @@ async fn persisted_rows(mirror: &PhysicalMirror) -> Vec<(i32, String)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
+async fn physical_union_reads_cover_commits_before_iceberg() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut resources = TestResources::new(setup_connection().await);
+    let name = format!("ml_live_{}", uuid::Uuid::new_v4().simple());
+    let other = format!("{name}_other");
+    resources.add_table(&name);
+    resources.add_table(&other);
+    resources.add_slot(&name);
+    let client = resources.client();
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE {name}(id int PRIMARY KEY, v text);
+         CREATE TABLE {other}(id int);
+         SELECT pg_create_physical_replication_slot('{name}', true)"
+        ))
+        .await
+        .unwrap();
+    let mut mirror = open_mirror(&name, dir.path()).await;
+    let reader = mirror.reader();
+    let flush = mirror.resources().table_event_manager.subscribe_flush_lsn();
+    let start = mirror.restart_position();
+    assert!(reader.lsn_reached(Some(start.lsn)));
+
+    // The WAL marker is past a staged row and an unrelated commit. Readers
+    // should be able to reach it without waiting for the source to write again.
+    let slow = setup_connection().await;
+    slow.batch_execute(&format!("BEGIN; INSERT INTO {name} VALUES(1,'open')"))
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!("INSERT INTO {other} VALUES(1)"))
+        .await
+        .unwrap();
+    let marker: PgLsn = client
+        .query_one("SELECT pg_current_wal_flush_lsn()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let marker = u64::from(marker);
+    assert!(marker > start.lsn);
+    timeout(Duration::from_secs(10), async {
+        while !reader.lsn_reached(Some(marker)) {
+            assert!(mirror.step().await.unwrap().is_none());
+        }
+    })
+    .await
+    .expect("unrelated WAL stalled the reader");
+    let scan = async |lsn| {
+        let read = timeout(Duration::from_secs(5), reader.try_read(Some(lsn)))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rows = vec![];
+        common::visit_read(&read, |id, value| rows.push((id, value.to_owned())));
+        rows.sort();
+        rows
+    };
+    assert!(scan(marker).await.is_empty());
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {name} VALUES(2,'before'),(3,'deleted')"
+        ))
+        .await
+        .unwrap();
+    let first = next_commit(&mut mirror).await;
+    assert_eq!(
+        scan(first).await,
+        vec![(2, "before".into()), (3, "deleted".into())]
+    );
+    slow.batch_execute("ROLLBACK").await.unwrap();
+    client
+        .batch_execute(&format!(
+            "BEGIN; UPDATE {name} SET v='after' WHERE id=2; DELETE FROM {name} WHERE id=3; COMMIT"
+        ))
+        .await
+        .unwrap();
+    let second = next_commit(&mut mirror).await;
+    assert_eq!(scan(second).await, vec![(2, "after".into())]);
+    assert_eq!(*flush.borrow(), 0);
+    assert_eq!(mirror.restart_position(), start);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
 async fn physical_iceberg_commit_order_and_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let mut resources = TestResources::new(setup_connection().await);
@@ -544,13 +628,48 @@ async fn physical_replay_between_iceberg_flush_and_state_commit() {
     assert_eq!(mirror.durable_lsn(), first);
     let update = next_commit(&mut mirror).await;
     assert!(update > first);
+    // Now force the opposite ordering. The reader sees a new commit while
+    // checkpoint confirmation is pending. Only the earlier cut can be saved.
+    client.batch_execute(&format!(
+        "BEGIN; INSERT INTO {name} VALUES(3,'buffered'); UPDATE {name} SET v='live' WHERE id=1; COMMIT"
+    )).await.unwrap();
+    let marker: PgLsn = client
+        .query_one("SELECT pg_current_wal_flush_lsn()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let marker = u64::from(marker);
+    assert!(marker > update);
+    let saved = timeout(
+        Duration::from_secs(10),
+        mirror.delay_confirmation_until_read(marker),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(saved.lsn, update);
+    assert_eq!(mirror.durable_lsn(), update);
+    let live = mirror.reader().try_read(Some(marker)).await.unwrap();
+    let mut actual = Vec::new();
+    common::visit_read(&live, |id, v| actual.push((id, v.to_owned())));
+    actual.sort();
+    let expected = vec![
+        (1, "live".into()),
+        (2, "unchanged".into()),
+        (3, "buffered".into()),
+    ];
+    assert_eq!(actual, expected);
+    drop(live);
+    drop(mirror);
+    // The newer transaction must come back from WAL exactly once.
+    let mut mirror = open_mirror(&name, dir.path()).await;
+    assert_eq!(mirror.restart_position(), saved);
+    assert_eq!(mirror.durable_lsn(), update);
+    assert!(next_commit(&mut mirror).await > update);
     mirror.checkpoint().await.unwrap();
     drop(mirror);
     let mirror = open_mirror(&name, dir.path()).await;
-    assert_eq!(
-        persisted_rows(&mirror).await,
-        vec![(1, "after".into()), (2, "unchanged".into())]
-    );
+    assert_eq!(persisted_rows(&mirror).await, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

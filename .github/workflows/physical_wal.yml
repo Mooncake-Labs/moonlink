@@ -9,6 +9,8 @@ on:
       - 'src/moonlink/src/table_handler.rs'
       - 'src/moonlink/src/table_handler/errored_state_tests.rs'
       - 'src/moonlink/src/table_notify.rs'
+      - 'src/moonlink/src/table_handler_timer.rs'
+      - 'src/moonlink/src/union_read/read_state_manager.rs'
       - 'Cargo.lock'
       - 'scripts/test-physical.sh'
       - '.github/workflows/physical_wal.yml'
@@ -43,3 +45,7 @@ jobs:
           PHYSICAL_STRESS_DEBUG: "1"
           PHYSICAL_STRESS_ROWS: "16384"
         run: scripts/test-physical.sh --stress 17
+      - name: PostgreSQL commit to live buffer read within 200 ms at p99
+        env:
+          PHYSICAL_STRESS_DEBUG: "1"
+        run: scripts/test-physical.sh --freshness 17

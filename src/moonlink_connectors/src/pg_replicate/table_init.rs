@@ -82,8 +82,14 @@ pub async fn build_table_components(
     replication_state: &ReplicationState,
     table_components: TableComponents,
 ) -> Result<TableResources> {
-    let (resources, _handler) =
-        build_owned_table(mooncake_table_id, arrow_schema, base_path, table_components).await?;
+    let (resources, _handler) = build_owned_table(
+        mooncake_table_id,
+        arrow_schema,
+        base_path,
+        table_components,
+        create_table_handler_timers,
+    )
+    .await?;
     Ok(resources)
 }
 
@@ -94,6 +100,7 @@ pub(super) async fn build_owned_table(
     arrow_schema: ArrowSchema,
     base_path: &str,
     table_components: TableComponents,
+    create_timers: fn() -> moonlink::TableHandlerTimer,
 ) -> Result<(TableResources, TableHandler)> {
     // Recreate write-through cache directory.
     let write_cache_path = PathBuf::from(base_path).join(&mooncake_table_id);
@@ -167,7 +174,7 @@ pub(super) async fn build_owned_table(
         &table_components.moonlink_table_config.iceberg_table_config,
         &table,
     );
-    let table_handler_timers = create_table_handler_timers();
+    let table_handler_timers = create_timers();
     let table_handler = TableHandler::new(
         table,
         event_sync_sender,

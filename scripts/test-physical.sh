@@ -2,11 +2,15 @@
 # Run against disposable primaries only. No existing DATABASE_URL is used.
 set -euo pipefail
 tests=(cargo test --locked -p moonlink_connectors --features physical-integration)
-if [[ "${1:-}" == "--stress" ]]; then
+if [[ "${1:-}" == "--stress" || "${1:-}" == "--freshness" ]]; then
+    case "$1" in
+        --stress) test_name=crash_replay_and_verify_iceberg ;;
+        --freshness) test_name=commit_to_buffered_read ;;
+    esac
     shift
     tests+=(--test physical_stress)
     if [[ "${PHYSICAL_STRESS_DEBUG:-0}" != 1 ]]; then tests+=(--release); fi
-    args=(-- --ignored --nocapture)
+    args=("$test_name" -- --ignored --nocapture --exact)
     export MOONLINK_DISPOSABLE_STRESS=1
     if (( $# == 0 )); then set -- 17; fi
 else

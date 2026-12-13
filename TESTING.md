@@ -90,6 +90,17 @@ cargo test --locked -p moonlink_connectors --lib --features physical-integration
 
 The suite compares native values with COPY output and reads back the persisted Iceberg table after reopening the mirror. It checks Parquet rows with deletion vectors applied, commit ordering, rollback, savepoints, updates, external TOAST, supported page compression methods and failure midway through a streamed transaction. Recovery tests cover both an acknowledged open transaction and a crash after Iceberg publication but before the state commit.
 
+#### Buffered read freshness
+
+```sh
+scripts/test-physical.sh --freshness 17
+PHYSICAL_FRESHNESS_WRITERS=8 scripts/test-physical.sh --freshness 17
+```
+
+This release test runs the physical mirror and a live union reader in one process against a disposable primary. Each writer commits 200 individual inserts at 100 ms intervals. The reader polls the latest read state every 2 ms, scans each new state and checks the values. Timing starts when PostgreSQL acknowledges a commit and ends when a scan has returned its row. This includes read materialization and scanning. The test reports p50, p95, p99, maximum and the number of commits returned within 200 ms. It fails if p99 exceeds 200 ms, a row disappears or duplicates, or no row is readable before the first Iceberg flush.
+
+The physical version matrix also verifies that open and aborted transactions stay invisible, that an unrelated commit can satisfy a WAL position requested by a reader, and that a live read ahead of the durable checkpoint recovers exactly once.
+
 #### Stress and process recovery
 
 Run on a Unix host with Docker, Bash, OpenSSL, `ps`, `kill` and several GiB of free disk. The script starts a disposable primary, launches the real CLI, and removes the container on exit. The default release run inserts 270,000 rows with a 1 KiB value each in a single transaction. The number of rows must be at least 4,096. The verifier keeps the source values in its own process for an exact comparison.

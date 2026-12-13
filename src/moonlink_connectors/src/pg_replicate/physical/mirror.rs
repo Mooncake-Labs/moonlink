@@ -4,7 +4,7 @@ mod state;
 mod worker;
 use self::{
     state::{Checkpoint, Store},
-    worker::Worker,
+    worker::{ReadAhead, Worker},
 };
 use super::{
     heap::{self, RawChange, Tid},
@@ -100,6 +100,12 @@ impl PhysicalMirror {
 
     pub fn resources(&self) -> &TableResources {
         &self.table
+    }
+
+    /// Obtain a live union reader before handing the mirror to `run_until`.
+    /// The handle is scoped to this writer. Reacquire it after a reconnect.
+    pub fn reader(&self) -> moonlink::ReadStateManager {
+        self.table.read_state_manager.clone()
     }
 
     pub fn durable_lsn(&self) -> u64 {
@@ -275,6 +281,9 @@ impl PhysicalMirror {
                 .to_str()
                 .ok_or(Invalid("invalid work directory"))?,
             components,
+            // Leave room for WAL transport and read materialization in a
+            // 200 ms budget. This only schedules in-process union snapshots.
+            || moonlink::TableHandlerTimer::with_snapshot_interval(Duration::from_millis(40)),
         )
         .await?;
         let seed = checkpoint.seed_pending;
@@ -303,6 +312,8 @@ impl PhysicalMirror {
             mirror.work(Worker::bootstrap).await?;
             mirror.checkpoint().await?;
         }
+        // Also cover the initial position of an empty or recovered table.
+        mirror.table.replication_state.mark(position.lsn);
         Ok(mirror)
     }
 
@@ -339,7 +350,7 @@ impl PhysicalMirror {
         self.stopped = true;
         self.table.table_event_manager.check_healthy()?;
         let record = self.stream.next_record().await?;
-        let result = self.work(move |w| w.process(vec![record])).await?;
+        let result = self.work(move |w| w.process(&[record])).await?;
         self.stopped = false;
         Ok(result)
     }
@@ -367,12 +378,12 @@ impl PhysicalMirror {
                 _ = tick.tick() => {
                     self.table.table_event_manager.check_healthy()?;
                     if self.stream.position() != self.restart {
-                        self.checkpoint().await?;
+                        self.checkpoint_inner(true).await?;
                     }
                 }
                 batch = self.stream.next_batch() => {
                     let records = batch?;
-                    self.work(move |w| w.process(records)).await?;
+                    self.work(move |w| w.process(&records)).await?;
                 }
             }
         }
@@ -381,30 +392,66 @@ impl PhysicalMirror {
     /// Persist Iceberg first, then atomically commit tuples, pending WAL and
     /// the decoder position. A crash at any point replays from the older state.
     pub async fn checkpoint(&mut self) -> Result<WalPosition> {
-        let start = std::time::Instant::now();
+        // Callers driving step() expect the next record to remain unread.
+        self.checkpoint_inner(false).await
+    }
+
+    async fn checkpoint_inner(&mut self, streaming: bool) -> Result<WalPosition> {
         if self.stopped {
             return Err(Invalid("reopen the physical mirror"));
         }
         self.stopped = true;
         self.table.table_event_manager.check_healthy()?;
-        if self.applied > self.durable {
-            let request = persist(&mut self.table.table_event_manager, self.applied);
-            let flush = tokio::time::timeout(Duration::from_secs(300), request);
-            self.stream
-                .with_heartbeat(flush)
-                .await?
-                .map_err(|_| Invalid("Iceberg flush timed out"))??;
-            self.durable = self.applied;
-        }
+        let request = if self.applied > self.durable {
+            let start = request_flush(&mut self.table.table_event_manager, self.applied);
+            let bounded = tokio::time::timeout(Duration::from_secs(120), start);
+            Some(
+                self.stream
+                    .with_heartbeat(bounded)
+                    .await?
+                    .map_err(|_| Invalid("Iceberg writer stalled"))?,
+            )
+        } else {
+            None
+        };
+        self.finish_checkpoint(streaming, request).await
+    }
+
+    async fn finish_checkpoint(
+        &mut self,
+        streaming: bool,
+        request: Option<impl std::future::Future<Output = Result<()>>>,
+    ) -> Result<WalPosition> {
+        let start = std::time::Instant::now();
         let pos = self.stream.position();
-        self.work(move |worker| {
-            if worker.checkpoint.position != pos {
-                return Err(Invalid("incomplete WAL batch"));
-            }
-            worker.store.save(&worker.checkpoint)
-        })
-        .await?;
-        self.stream.acknowledge().await?;
+        let applied = self.applied;
+        let mut ahead = ReadAhead::default();
+        if let Some(wait) = request {
+            let flush = tokio::time::timeout(Duration::from_secs(300), wait);
+            tokio::pin!(flush);
+            let result = loop {
+                if !streaming || !ahead.has_capacity() {
+                    break self.stream.with_heartbeat(flush).await?;
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut flush => break result,
+                    batch = self.stream.next_batch() => {
+                        let records = batch?;
+                        ahead = self.work(move |worker| {
+                            ahead.push(worker, records)?;
+                            Ok(ahead)
+                        }).await?;
+                    }
+                }
+            };
+            result.map_err(|_| Invalid("Iceberg flush timed out"))??;
+            self.table.table_event_manager.check_healthy()?;
+            self.durable = applied;
+        }
+        self.work(move |worker| ahead.save(worker, pos, applied))
+            .await?;
+        self.stream.acknowledge_through(pos.lsn).await?;
         tracing::info!(
             target: "moonlink_physical",
             restart_lsn = %PgLsn::from(pos.lsn),
@@ -416,30 +463,57 @@ impl PhysicalMirror {
         self.stopped = false;
         Ok(pos)
     }
+
+    // Hold the completion notification until a later commit is readable.
+    // The actual Iceberg publication and all slot feedback are real.
+    #[cfg(all(test, feature = "physical-integration"))]
+    pub(in crate::pg_replicate) async fn delay_confirmation_until_read(
+        &mut self,
+        marker: u64,
+    ) -> Result<WalPosition> {
+        let reader = self.reader();
+        request_flush(&mut self.table.table_event_manager, self.applied)
+            .await
+            .await?;
+        self.finish_checkpoint(
+            true,
+            Some(async move {
+                reader.try_read(Some(marker)).await?;
+                Ok(())
+            }),
+        )
+        .await
+    }
 }
 
-async fn persist(manager: &mut TableEventManager, lsn: u64) -> Result<()> {
+// The receivers are independent of the handler, so we can keep feeding it
+// committed rows while waiting for publication of the checkpoint.
+async fn request_flush(
+    manager: &mut TableEventManager,
+    lsn: u64,
+) -> impl std::future::Future<Output = Result<()>> + use<> {
     // The normal force-snapshot answer can include replication progress
     // observed while the table was idle. It can even be cached from a request
     // preceding our writes. Physical mirrors never send ReplicationProgress,
     // so only a completed Iceberg snapshot advances this flush receiver.
     let mut flush = manager.subscribe_flush_lsn();
     let mut result = manager.initiate_snapshot(lsn).await;
-    while *flush.borrow_and_update() < lsn {
-        tokio::select! {
-            changed = flush.changed() => {
-                changed.map_err(|_| Invalid("Iceberg flush channel closed"))?;
-            }
-            changed = result.changed() => {
-                changed.map_err(|_| Invalid("Iceberg snapshot channel closed"))?;
-                if let Some(Err(err)) = &*result.borrow_and_update() {
-                    return Err(err.clone().into());
+    async move {
+        while *flush.borrow_and_update() < lsn {
+            tokio::select! {
+                changed = flush.changed() => {
+                    changed.map_err(|_| Invalid("Iceberg flush channel closed"))?;
+                }
+                changed = result.changed() => {
+                    changed.map_err(|_| Invalid("Iceberg snapshot channel closed"))?;
+                    if let Some(Err(err)) = &*result.borrow_and_update() {
+                        return Err(err.clone().into());
+                    }
                 }
             }
         }
+        Ok(())
     }
-    manager.check_healthy()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -458,7 +532,7 @@ mod tests {
         signals
             .force_snapshot_completion_tx
             .send_replace(Some(Ok(42)));
-        let mut waiting = std::pin::pin!(persist(&mut manager, 42));
+        let mut waiting = std::pin::pin!(request_flush(&mut manager, 42).await);
         assert!(
             futures::poll!(&mut waiting).is_pending(),
             "checkpoint escaped before Iceberg persisted commit 42"
