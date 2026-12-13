@@ -1,7 +1,13 @@
-//! Cluster-wide physical WAL input. This deliberately bypasses the per-database
-//! pgoutput sink: a physical record is not a committed row change.
+#![warn(warnings)]
+//! Physical WAL transport, heap decoding and commit-ordered Iceberg replication.
 mod decoder;
+mod heap;
+pub use heap::{HeapChange, HeapSchema};
+mod mirror;
 mod record;
+mod reorder;
+pub use mirror::PhysicalMirror;
+pub use reorder::{CommittedTransaction, ReorderBuffer};
 
 use super::clients::postgres::{build_tls_connector, ReplicationClientError};
 use bytes::Bytes;
@@ -24,11 +30,19 @@ use tokio_postgres::{
 #[derive(Debug, Error)]
 pub enum PhysicalError {
     #[error(transparent)]
+    Sink(#[from] crate::Error),
+    #[error(transparent)]
+    Storage(#[from] moonlink::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
     Client(#[from] ReplicationClientError),
     #[error(transparent)]
     Postgres(#[from] tokio_postgres::Error),
     #[error("physical replication: {0}")]
     Invalid(&'static str),
+    #[error("column {column}: {reason}")]
+    Column { column: String, reason: String },
     #[error("invalid WAL at {lsn}: {reason}")]
     Wal { lsn: PgLsn, reason: &'static str },
 }
@@ -36,7 +50,9 @@ pub enum PhysicalError {
 type Result<T> = std::result::Result<T, PhysicalError>;
 
 /// Persist together with the decoder's durable output, before acknowledging.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode,
+)]
 pub struct WalPosition {
     pub system_id: u64,
     pub timeline: u32,
@@ -47,6 +63,7 @@ pub struct WalPosition {
 pub struct PhysicalStream {
     stream: Pin<Box<ReplicationStream>>,
     driver: JoinHandle<()>,
+    uri: String,
     decoder: Decoder,
     position: WalPosition,
     flushed: u64,
@@ -150,7 +167,7 @@ impl PhysicalStream {
                 "checkpoint belongs to a different cluster or timeline",
             ));
         }
-        if position.lsn == 0 || position.lsn % 8 != 0 || position.lsn > current.lsn {
+        if position.lsn == 0 || !position.lsn.is_multiple_of(8) || position.lsn > current.lsn {
             return Err(PhysicalError::Invalid("invalid checkpoint LSN"));
         }
         let decoder = Decoder::new(version / 10000, segment, position, resume.is_none())?;
@@ -164,6 +181,7 @@ impl PhysicalStream {
         Ok(Self {
             stream: Box::pin(ReplicationStream::new(copy)),
             driver,
+            uri: uri.to_owned(),
             decoder,
             position,
             flushed: 0,
@@ -209,7 +227,7 @@ impl PhysicalStream {
             };
             match message {
                 ReplicationMessage::XLogData(data) => {
-                    self.decoder.push(data.wal_start(), data.data())?
+                    self.decoder.push(data.wal_start(), data.into_data())?
                 }
                 ReplicationMessage::PrimaryKeepAlive(k) => {
                     if k.reply() != 0 {

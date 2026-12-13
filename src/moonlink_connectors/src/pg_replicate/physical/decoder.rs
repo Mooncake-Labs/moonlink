@@ -1,7 +1,7 @@
 //! PostgreSQL access/xlog_internal.h and access/xlogrecord.h. WAL pages,
 //! XLogData messages, and record boundaries are independent of one another.
 use super::{PhysicalError, Result, WalPosition, WalRecord};
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 
 pub(super) const PAGE: u64 = 8192;
 const MAX_RECORD: usize = (1 << 30) - 1;
@@ -13,7 +13,7 @@ pub(super) struct Decoder {
     start: WalPosition,
     tail: bool,
     cursor: u64,
-    input: BytesMut,
+    input: Bytes,
     record_start: u64,
     previous: Option<u64>,
     record: BytesMut,
@@ -42,7 +42,7 @@ impl Decoder {
             start,
             tail,
             cursor: start.lsn / PAGE * PAGE,
-            input: BytesMut::new(),
+            input: Bytes::new(),
             record_start: 0,
             previous: None,
             record: BytesMut::new(),
@@ -63,11 +63,19 @@ impl Decoder {
         }
     }
 
-    pub(super) fn push(&mut self, lsn: u64, bytes: &[u8]) -> Result<()> {
+    pub(super) fn push(&mut self, lsn: u64, bytes: Bytes) -> Result<()> {
         if lsn != self.received() || lsn.checked_add(bytes.len() as u64).is_none() {
             return Err(self.error("non-contiguous XLogData"));
         }
-        self.input.extend_from_slice(bytes);
+        // XLogData usually ends on a page boundary. Keep its backing buffer
+        // and only coalesce if a header or record fragment was split.
+        self.input = if self.input.is_empty() {
+            bytes
+        } else {
+            let mut joined = BytesMut::from(std::mem::take(&mut self.input));
+            joined.extend_from_slice(&bytes);
+            joined.freeze()
+        };
         Ok(())
     }
 
@@ -77,7 +85,7 @@ impl Decoder {
     }
 
     fn page_header(&mut self) -> Result<bool> {
-        let long = self.cursor % self.segment == 0;
+        let long = self.cursor.is_multiple_of(self.segment);
         let size = if long { 40 } else { 24 };
         // On resume we re-read the page header but skip its already-consumed prefix.
         let prefix = self.start.lsn.saturating_sub(self.cursor) as usize;
@@ -136,7 +144,7 @@ impl Decoder {
                     None
                 });
             }
-            if self.cursor % PAGE == 0 && !self.page_header()? {
+            if self.cursor.is_multiple_of(PAGE) && !self.page_header()? {
                 return Ok(None);
             }
             if self.remaining == 0 {
@@ -156,23 +164,28 @@ impl Decoder {
             if self.input.len() < aligned {
                 return Ok(None);
             }
-            if !self.discard {
-                self.record.extend_from_slice(&self.input[..count]);
-            }
-            self.advance(aligned);
             self.remaining -= count;
-            if self.remaining != 0 {
+            if self.discard {
+                self.advance(aligned);
+                self.discard = self.remaining != 0;
                 continue;
             }
-            if std::mem::take(&mut self.discard) {
-                continue;
-            }
-            let mut record = WalRecord::parse(
-                self.record_start,
-                self.cursor,
-                self.record.split().freeze(),
-                self.major,
-            )?;
+            let raw = if self.remaining == 0 && self.record.is_empty() {
+                // Most records fit on one page and can borrow the frame.
+                self.cursor += aligned as u64;
+                let mut raw = self.input.split_to(aligned);
+                raw.truncate(count);
+                raw
+            } else {
+                // A continuation has a WAL page header between its pieces.
+                self.record.extend_from_slice(&self.input[..count]);
+                self.advance(aligned);
+                if self.remaining != 0 {
+                    continue;
+                }
+                self.record.split().freeze()
+            };
+            let mut record = WalRecord::parse(self.record_start, self.cursor, raw, self.major)?;
             if self.previous.is_some_and(|lsn| lsn != record.previous_lsn) {
                 return Err(self.error("broken WAL record chain"));
             }
@@ -214,12 +227,14 @@ mod tests {
     fn page(lsn: u64, remaining: u32) -> Vec<u8> {
         let mut bytes = vec![];
         bytes.put_u16_le(0xd10d);
-        bytes.put_u16_le(u16::from(remaining != 0) | if lsn % SEGMENT == 0 { 2 } else { 0 });
+        bytes.put_u16_le(
+            u16::from(remaining != 0) | if lsn.is_multiple_of(SEGMENT) { 2 } else { 0 },
+        );
         bytes.put_u32_le(1);
         bytes.put_u64_le(lsn);
         bytes.put_u32_le(remaining);
         bytes.put_u32_le(0);
-        if lsn % SEGMENT == 0 {
+        if lsn.is_multiple_of(SEGMENT) {
             bytes.put_u64_le(42);
             bytes.put_u32_le(SEGMENT as u32);
             bytes.put_u32_le(PAGE as u32);
@@ -239,6 +254,19 @@ mod tests {
     }
 
     #[test]
+    fn contiguous_record_shares_the_received_frame() {
+        let mut bytes = page(PAGE, 0);
+        bytes.extend(record(&[255, 1, 42]));
+        bytes.extend([0; 5]);
+        let frame = Bytes::from(bytes);
+        let mut reader = decoder(PAGE, false);
+        reader.push(PAGE, frame.clone()).unwrap();
+        let decoded = reader.next().unwrap().unwrap();
+        assert_eq!(decoded.raw.as_ptr(), frame[24..].as_ptr());
+        assert_eq!(decoded.main_data[..], [42]);
+    }
+
+    #[test]
     fn one_byte_frames_split_header_across_segments() {
         let mut bytes = page(SEGMENT - PAGE, 0);
         bytes.resize(PAGE as usize - 8, 0);
@@ -249,10 +277,14 @@ mod tests {
         bytes.extend([0; 5]);
         let mut reader = decoder(SEGMENT - 8, false);
         for byte in &bytes[..bytes.len() - 1] {
-            reader.push(reader.received(), &[*byte]).unwrap();
+            reader
+                .push(reader.received(), Bytes::copy_from_slice(&[*byte]))
+                .unwrap();
             assert!(reader.next().unwrap().is_none());
         }
-        reader.push(reader.received(), &[0]).unwrap();
+        reader
+            .push(reader.received(), Bytes::from_static(&[0]))
+            .unwrap();
         let result = reader.next().unwrap().unwrap();
         assert_eq!(result.raw, row);
         assert_eq!(result.main_data[..], [7]);
@@ -266,10 +298,10 @@ mod tests {
         data.extend([0; 8]);
         data.extend(record(&[]));
         let mut reader = decoder(PAGE, true);
-        reader.push(PAGE, &data).unwrap();
+        reader.push(PAGE, Bytes::copy_from_slice(&data)).unwrap();
         assert_eq!(reader.next().unwrap().unwrap().start_lsn, PAGE + 32);
         let mut reader = decoder(PAGE, false);
-        reader.push(PAGE, &data).unwrap();
+        reader.push(PAGE, Bytes::copy_from_slice(&data)).unwrap();
         assert!(reader.next().is_err());
     }
 
@@ -281,7 +313,7 @@ mod tests {
             let mut reader = decoder(SEGMENT, false);
             let mut bad = bytes.clone();
             bad[offset] ^= 0x80;
-            reader.push(SEGMENT, &bad).unwrap();
+            reader.push(SEGMENT, bad.into()).unwrap();
             assert!(reader.next().is_err(), "offset {offset}");
         }
     }
@@ -289,11 +321,11 @@ mod tests {
     #[test]
     fn rejects_gaps_overlap_and_broken_chains() {
         let mut reader = decoder(PAGE, false);
-        assert!(reader.push(PAGE + 1, &[1]).is_err());
-        reader.push(PAGE, &page(PAGE, 0)).unwrap();
-        assert!(reader.push(PAGE, &[1]).is_err());
+        assert!(reader.push(PAGE + 1, Bytes::from_static(&[1])).is_err());
+        reader.push(PAGE, page(PAGE, 0).into()).unwrap();
+        assert!(reader.push(PAGE, Bytes::from_static(&[1])).is_err());
         reader
-            .push(reader.received(), &record(&[]).repeat(2))
+            .push(reader.received(), record(&[]).repeat(2).into())
             .unwrap();
         assert!(reader.next().unwrap().is_some());
         assert!(reader.next().is_err());

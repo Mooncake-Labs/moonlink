@@ -76,21 +76,38 @@ raw deletes│              │   │              │
 
 Mirroring a table sets `REPLICA IDENTITY FULL` on the source table, so updates carry full old rows, including unchanged TOASTed columns.
 
-### Experimental physical WAL input
+### Physical PostgreSQL to Iceberg replication (experimental)
 
-For native WAL consumers, [`PhysicalStream`](src/moonlink_connectors/src/pg_replicate/physical.rs) streams cluster-wide WAL directly from a PostgreSQL walsender. It works with `wal_level=replica` or `logical`. The connection needs replication privileges and a matching `replication` entry in `pg_hba.conf`. Treat WAL as sensitive data from **every database** in the cluster.
+The `moonlink-physical` executable mirrors one permanent PostgreSQL heap into a local Iceberg warehouse. It uses native physical WAL with `wal_level=replica` or `logical` and needs no publication or replica identity change. The existing Moonlink service and its table-management API use logical replication by default.
 
-With `DATABASE_URL` set, run this short-lived metadata preview and write to a logged table in another session.
+Use a dedicated physical slot and a private local directory for each mirror. The source needs physical replication access in `pg_hba.conf`, SQL catalog access including `pg_control_system()` and `pg_control_checkpoint()`, and permission to lock and read the source and its TOAST table. Seeding a nonempty table uses the `pageinspect` extension and its privileged `get_raw_page` function. Treat the connection as privileged. It receives WAL from **every database** in the cluster.
 
-```sh
-cargo run -p moonlink_connectors --example physical_wal
+For a source table named `public.events`, set `DATABASE_URL` to the source database. Run the SQL once as an administrator.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+SELECT pg_create_physical_replication_slot('moonlink_events', true);
 ```
 
-The preview uses a temporary slot and retains WAL until you stop it with Ctrl-C. The connector checks page headers, record chains and CRC32C, then returns each raw `XLogRecord` with its LSNs, transaction ID, resource manager, block references, encoded page images and data. The decoder recognizes PostgreSQL 14–19 page formats on little-endian servers with 8 KiB WAL pages and 8-byte alignment. It stops on corruption, an unsupported page format or a timeline change.
+```sh
+cargo run --release --locked -p moonlink_connectors --bin moonlink-physical -- \
+    public.events moonlink_events ./events-mirror
+```
 
-For a restartable consumer, provision a dedicated physical slot with WAL reservation before obtaining a starting position. Use `PhysicalStream::resume(uri, slot, position)` with a known record boundary for that cluster and timeline. Persist `stream.position()` atomically with the output of `next_record()` before calling `acknowledge()`. On disconnect, reconnect with the persisted position. Monitor `pg_replication_slots.restart_lsn` and remove the dedicated slot when retiring the consumer.
+The initial scan holds a `SHARE` lock that blocks writes while it captures visible heap tuples and the WAL boundary. The command writes Iceberg v3 data under `events-mirror/warehouse/public/events` and keeps a local recovery checkpoint under `events-mirror/state`. It requests snapshots every five seconds when changes are pending. Ctrl-C requests a final checkpoint. Restart with the same directory, source, slot and destination. Never discard the state directory while using that slot.
 
-Physical records can describe uncommitted work and page changes. This API leaves heap reconstruction, TOAST, catalog mapping and transaction visibility to the consumer. Existing Iceberg mirrors still use logical replication.
+[PhysicalMirror](src/moonlink_connectors/src/pg_replicate/physical/mirror.rs) resolves table and TOAST file identities from the catalog. Its [reorder buffer](src/moonlink_connectors/src/pg_replicate/physical/reorder.rs) collects WAL by transaction ID, discards aborted changes, and merges committed savepoints in WAL order. Updates and deletes use saved heap tuple locations, including for compressed update deltas. The writer validates the transaction before sending it to Moonlink. It acknowledges WAL only after Iceberg persistence and a synced local checkpoint with no outstanding changes. If Iceberg is ahead after a crash, replay rebuilds the local index and skips previously persisted commits.
+
+Monitor `pg_replication_slots.restart_lsn`. Long transactions, a stopped process or an error can retain WAL on the primary. Drop the dedicated slot when retiring the mirror.
+
+#### Coverage and limits
+
+- PostgreSQL 14–19 on little-endian servers with UTF-8, 8 KiB heap and WAL pages, and 8-byte alignment. Supports inserts, multi-row COPY, updates, deletes, speculative inserts, savepoints, ordinary prepared DML, uncompressed full-page images and inline or external TOAST with PGLZ or LZ4 compression.
+- Scalars include boolean, int2/4/8, float4/8, numeric, oid, text, varchar, char, internal `"char"`, name, bytea, UUID, JSON, JSONB, date, time, timestamp and timestamptz. Enums, domains, composites and one-dimensional arrays of supported types with lower bound 1 are decoded. Decimal values must fit Decimal128 exactly. Unconstrained and nested numerics use decimal(38,10).
+- Unsupported examples include interval, timetz, inet, ranges, multidimensional arrays, non-finite numerics, generated or dropped columns, and compressed page images needed for tuple reconstruction. Keep schema and type definitions fixed. DDL, TRUNCATE, rewrites, failover and timeline changes require a fresh mirror. A decoding failure stops progress.
+- Live heap tuples and TOAST chunks are indexed in memory and saved locally. The reorder buffer has a 256 MiB budget and no disk spill. TOAST reconstruction is limited to 64 MiB per value. Allow space for a full checkpoint and monitor slot retention. This path is intended for testing on bounded tables.
+
+For raw WAL inspection, `cargo run -p moonlink_connectors --example physical_wal` uses a temporary slot and prints only record metadata. [PhysicalStream](src/moonlink_connectors/src/pg_replicate/physical.rs) also exposes individual verified records for diagnostics.
 
 ## Read Path
 

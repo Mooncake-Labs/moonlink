@@ -25,7 +25,7 @@ pub struct SlotInfo {
 
 /// A client for Postgres logical replication
 pub struct ReplicationClient {
-    postgres_client: PostgresClient,
+    pub(in crate::pg_replicate) postgres_client: PostgresClient,
     in_txn: bool,
     /// Replication session that exported the current snapshot from a temporary slot. Kept open
     /// until the transaction ends: the snapshot stays importable only while it is idle, and closing

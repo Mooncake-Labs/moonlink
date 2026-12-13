@@ -75,14 +75,28 @@ Two rules for these suites:
 
 ### Physical WAL integration
 
-The physical test runs separately from the local `pg` tier. It needs a throwaway primary with
-`wal_level=replica` or `logical`, a superuser, and a `pg_hba.conf` rule for physical replication from
-the test host. Set `DATABASE_URL` to that instance. The test creates a table and physical slots,
-forces a WAL segment switch, checks replay and feedback, and removes its fixtures.
+Run the disposable Docker matrix from the repository root. It starts PostgreSQL 14 through 19 with `wal_level=replica`, creates `pageinspect`, enables prepared transactions and removes each test container on exit.
 
 ```sh
-cargo test -p moonlink_connectors --lib --features physical-integration physical_wal_replay
+scripts/test-physical.sh
+scripts/test-physical.sh 14 17   # subset
 ```
+
+To use an existing **throwaway** primary, set `DATABASE_URL` with superuser access. Enable `wal_level=replica` or `logical`, install `pageinspect` in that database, and allow physical replication from the test host. The tests create tables and slots, run CHECKPOINT and force a WAL switch. Set `max_prepared_transactions` above zero for the two-phase cases.
+
+```sh
+cargo test --locked -p moonlink_connectors --lib --features physical-integration physical_test::
+```
+
+The suite compares native values with COPY output and reads back the persisted Iceberg table after reopening the mirror. It checks Parquet rows with deletion vectors applied, commit ordering, rollback, savepoints, updates, external TOAST, replica restart and failure midway through a transaction. A checkpoint taken while another transaction is open must retain its replay position.
+
+### Ingestion benchmark
+
+```sh
+cargo bench --locked -p moonlink_connectors --bench ingest
+```
+
+The benchmark builds 131,072 one-KiB COPY rows in 1,024-row batches and parses 50,000 arrays of 128 integers. Run the resulting `target/release/deps/ingest-<hash>` executable directly under `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux for peak memory. These measurements exclude network and storage time.
 
 ## Tiers
 

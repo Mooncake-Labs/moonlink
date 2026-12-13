@@ -2,7 +2,7 @@ use super::{PhysicalError, Result};
 use bytes::{Buf, Bytes};
 
 /// Physical file identity. A relfilenode can change on a table rewrite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub struct Relation {
     pub tablespace: u32,
     pub database: u32,
@@ -17,6 +17,9 @@ pub struct Block {
     pub fork: u8,
     pub number: u32,
     pub image: Bytes,
+    /// Offset of the omitted zero-filled hole in an uncompressed image.
+    /// None for compressed images and blocks without an image.
+    pub image_hole: Option<usize>,
     pub data: Bytes,
 }
 
@@ -36,6 +39,36 @@ pub struct WalRecord {
 }
 
 impl WalRecord {
+    /// A long-running XID holding a small change must not pin a whole
+    /// XLogData frame full of unrelated WAL. Detach only queued changes.
+    pub(super) fn detach(&mut self) -> Result<()> {
+        let raw = Bytes::copy_from_slice(&self.raw);
+        let rebase = |part: &mut Bytes| -> Result<()> {
+            if !part.is_empty() {
+                let start = (part.as_ptr() as usize).wrapping_sub(self.raw.as_ptr() as usize);
+                let end = start.saturating_add(part.len());
+                if end > raw.len() {
+                    return Err(PhysicalError::Invalid("invalid WAL slice"));
+                }
+                *part = raw.slice(start..end);
+            }
+            Ok(())
+        };
+        for block in &mut self.blocks {
+            rebase(&mut block.data)?;
+            rebase(&mut block.image)?;
+        }
+        rebase(&mut self.main_data)?;
+        self.raw = raw;
+        Ok(())
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.raw.len()
+            + std::mem::size_of::<Self>()
+            + self.blocks.capacity() * std::mem::size_of::<Block>()
+    }
+
     pub(super) fn parse(start: u64, end: u64, raw: Bytes, major: u32) -> Result<Self> {
         let invalid = |reason| PhysicalError::Wal {
             lsn: start.into(),
@@ -91,12 +124,15 @@ impl WalRecord {
                         return Err(invalid("inconsistent block data flag"));
                     }
                     let mut image_len = 0;
+                    let mut image_hole = None;
                     if flags & 0x10 != 0 {
                         image_len = header.try_get_u16_le().map_err(truncated)? as usize;
-                        header.try_get_u16_le().map_err(truncated)?; // hole offset
+                        let offset = header.try_get_u16_le().map_err(truncated)? as usize;
                         let image_flags = header.try_get_u8().map_err(truncated)?;
                         let compression = if major == 14 { 0x02 } else { 0x1c };
-                        if image_flags & 1 != 0 && image_flags & compression != 0 {
+                        if image_flags & compression == 0 {
+                            image_hole = Some(offset);
+                        } else if image_flags & 1 != 0 {
                             header.try_get_u16_le().map_err(truncated)?; // hole length
                         }
                     }
@@ -113,6 +149,7 @@ impl WalRecord {
                         relation: relation.ok_or_else(|| invalid("missing relation locator"))?,
                         number: header.try_get_u32_le().map_err(truncated)?,
                         image: Bytes::new(),
+                        image_hole,
                         data: Bytes::new(),
                     };
                     payload += image_len + data_len;
