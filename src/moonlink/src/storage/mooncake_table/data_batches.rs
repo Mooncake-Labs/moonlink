@@ -82,20 +82,79 @@ pub(super) fn approx_row_bytes(values: &[RowValue]) -> usize {
     APPROX_ROW_OVERHEAD_BYTES + values.iter().map(approx_value_bytes).sum::<usize>()
 }
 
-/// A streaming buffered writer for column-oriented data.
-/// Creates new buffers when the current one is full and links them together.
-pub struct ColumnStoreBuffer {
-    /// The Arrow schema defining the structure of the data
+/// Accumulate one Arrow batch. COPY readers transfer ownership to the writer
+/// at rotation. Only the mutable table store needs to keep completed batches.
+pub struct ColumnBatchBuilder {
     schema: Arc<Schema>,
-    /// Maximum number of rows per buffer before creating a new one
-    max_rows_per_buffer: usize,
+    columns: Vec<ColumnArrayBuilder>,
+    capacity: usize,
+    rows: usize,
+}
+
+impl ColumnBatchBuilder {
+    pub fn new(schema: Arc<Schema>, capacity: usize) -> Self {
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| ColumnArrayBuilder::new(field.data_type(), capacity))
+            .collect();
+        Self {
+            schema,
+            columns,
+            capacity,
+            rows: 0,
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.rows >= self.capacity
+    }
+
+    /// Accept either owned cells from COPY or borrowed cells from the mutable store.
+    pub fn append<T: std::borrow::Borrow<RowValue>>(
+        &mut self,
+        values: impl ExactSizeIterator<Item = T>,
+    ) -> Result<()> {
+        if values.len() != self.columns.len() {
+            return Err(arrow::error::ArrowError::InvalidArgumentError(format!(
+                "expected {} columns, got {}",
+                self.columns.len(),
+                values.len()
+            ))
+            .into());
+        }
+        for (column, value) in self.columns.iter_mut().zip(values) {
+            column.append_value(value.borrow())?;
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<Option<RecordBatch>> {
+        if self.rows == 0 {
+            return Ok(None);
+        }
+        let columns = self
+            .columns
+            .iter_mut()
+            .zip(self.schema.fields())
+            .map(|(builder, field)| {
+                let data_type = field.data_type();
+                std::mem::replace(builder, ColumnArrayBuilder::new(data_type, self.capacity))
+                    .finish(data_type)
+            })
+            .collect();
+        self.rows = 0;
+        Ok(Some(RecordBatch::try_new(self.schema.clone(), columns)?))
+    }
+}
+
+/// A streaming buffered writer that retains batches for row lookups and deletes.
+pub struct ColumnStoreBuffer {
+    current: ColumnBatchBuilder,
     /// Collection of record batches including the current one
     in_memory_batches: Vec<BatchEntry>,
-    /// Current batch being built
-    current_batch_builder: Vec<ColumnArrayBuilder>,
     current_rows: SharedRowBuffer,
-    /// Current row count in the current buffer
-    current_row_count: usize,
     /// Approximate in-memory bytes of all rows appended since the last drain.
     approx_bytes: usize,
     /// Batch ID allocator counter
@@ -110,27 +169,18 @@ impl ColumnStoreBuffer {
         max_rows_per_buffer: usize,
         batch_id_counter: Arc<BatchIdCounter>,
     ) -> Self {
-        let current_batch_builder = schema
-            .fields()
-            .iter()
-            .map(|field| ColumnArrayBuilder::new(field.data_type(), max_rows_per_buffer))
-            .collect();
-
         // Get the initial batch ID from the counter
         // To avoid initial id conflict we need to acquire a unique id.
         // Notice, `next` returns the value before change
         let initial_id = batch_id_counter.get_and_next() + 1;
 
         Self {
-            schema,
-            max_rows_per_buffer,
+            current: ColumnBatchBuilder::new(schema, max_rows_per_buffer),
             in_memory_batches: vec![BatchEntry {
                 id: initial_id,
                 batch: InMemoryBatch::new(max_rows_per_buffer),
             }],
-            current_batch_builder,
             current_rows: SharedRowBuffer::new(max_rows_per_buffer),
-            current_row_count: 0,
             approx_bytes: 0,
             batch_id_counter,
         }
@@ -144,87 +194,50 @@ impl ColumnStoreBuffer {
         &mut self,
         values: Vec<RowValue>,
     ) -> Result<(u64, usize, Option<(u64, Arc<RecordBatch>)>)> {
-        let mut new_batch: Option<(u64, Arc<RecordBatch>)> = None;
-        // Check if we need to finalize the current batch
-        if self.current_row_count >= self.max_rows_per_buffer {
-            new_batch = self.finalize_current_batch()?;
-        }
-
-        // Append values directly to builders - no MoonlinkRow needed
-        values.iter().enumerate().for_each(|(i, cell)| {
-            let _res = self.current_batch_builder[i].append_value(cell);
-            assert!(_res.is_ok());
-        });
-        self.current_row_count += 1;
-        self.approx_bytes += approx_row_bytes(&values);
-
-        Ok((
-            self.in_memory_batches.last().unwrap().id,
-            self.current_row_count - 1,
-            new_batch,
-        ))
+        self.append_values(&values)
     }
 
-    /// Append a row of data to the buffer. If the current buffer is full,
-    /// finalize it and start a new one.
-    ///
+    #[allow(clippy::type_complexity)]
+    fn append_values(
+        &mut self,
+        values: &[RowValue],
+    ) -> Result<(u64, usize, Option<(u64, Arc<RecordBatch>)>)> {
+        let batch = if self.current.is_full() {
+            self.finalize_current_batch()?
+        } else {
+            None
+        };
+        let offset = self.current.rows;
+        self.current.append(values.iter())?;
+        self.approx_bytes += approx_row_bytes(values);
+        Ok((self.in_memory_batches.last().unwrap().id, offset, batch))
+    }
+
     #[allow(clippy::type_complexity)]
     pub(super) fn append_row(
         &mut self,
         row: MoonlinkRow,
     ) -> Result<(u64, usize, Option<(u64, Arc<RecordBatch>)>)> {
-        let mut new_batch: Option<(u64, Arc<RecordBatch>)> = None;
-        // Check if we need to finalize the current batch
-        if self.current_row_count >= self.max_rows_per_buffer {
-            new_batch = self.finalize_current_batch()?;
-        }
-
-        for (idx, cell) in row.values.iter().enumerate() {
-            self.current_batch_builder[idx].append_value(cell)?;
-        }
-        self.current_row_count += 1;
-        self.approx_bytes += approx_row_bytes(&row.values);
+        let result = self.append_values(&row.values)?;
         self.current_rows.push(row);
-
-        Ok((
-            self.in_memory_batches.last().unwrap().id,
-            self.current_row_count - 1,
-            new_batch,
-        ))
+        Ok(result)
     }
 
-    /// Finalize the current batch, adding it to filled_batches and preparing for a new batch
-    ///
+    /// Keep a finished batch for readers and start the next one.
     pub fn finalize_current_batch(&mut self) -> Result<Option<(u64, Arc<RecordBatch>)>> {
-        if self.current_row_count == 0 {
+        let Some(finished) = self.current.finish()? else {
             return Ok(None);
-        }
-
-        // Convert the current rows into a RecordBatch
-        let columns = self
-            .current_batch_builder
-            .iter_mut()
-            .zip(self.schema.fields())
-            .map(|(builder, field)| {
-                let finished = std::mem::replace(
-                    builder,
-                    ColumnArrayBuilder::new(field.data_type(), self.max_rows_per_buffer),
-                );
-                Arc::new(finished.finish(field.data_type())) as ArrayRef
-            })
-            .collect();
-
-        let batch = Arc::new(RecordBatch::try_new(Arc::clone(&self.schema), columns)?);
+        };
+        let batch = Arc::new(finished);
         let last_batch = self.in_memory_batches.last_mut();
         last_batch.unwrap().batch.data = Some(batch.clone());
         let next_batch_id = self.batch_id_counter.get_and_next() + 1;
         self.in_memory_batches.push(BatchEntry {
             id: next_batch_id,
-            batch: InMemoryBatch::new(self.max_rows_per_buffer),
+            batch: InMemoryBatch::new(self.current.capacity),
         });
         // Reset the current batch
-        self.current_row_count = 0;
-        self.current_rows = SharedRowBuffer::new(self.max_rows_per_buffer);
+        self.current_rows = SharedRowBuffer::new(self.current.capacity);
 
         Ok(Some((next_batch_id - 1, batch)))
     }
@@ -317,7 +330,7 @@ impl ColumnStoreBuffer {
     }
 
     pub(super) fn drain(&mut self) -> Vec<BatchEntry> {
-        assert!(self.current_row_count == 0);
+        assert!(self.current.rows == 0);
         let last = self.in_memory_batches.pop();
         let current_batch = std::mem::take(&mut self.in_memory_batches);
         self.in_memory_batches.push(last.unwrap());
@@ -331,14 +344,11 @@ impl ColumnStoreBuffer {
     }
 
     pub(super) fn get_num_rows(&self) -> usize {
-        (self.in_memory_batches.len() - 1) * self.max_rows_per_buffer + self.current_row_count
+        (self.in_memory_batches.len() - 1) * self.current.capacity + self.current.rows
     }
 
     pub(super) fn get_commit_check_point(&self) -> RecordLocation {
-        RecordLocation::MemoryBatch(
-            self.in_memory_batches.last().unwrap().id,
-            self.current_row_count,
-        )
+        RecordLocation::MemoryBatch(self.in_memory_batches.last().unwrap().id, self.current.rows)
     }
 
     pub(super) fn get_latest_rows(&self) -> SharedRowBufferSnapshot {

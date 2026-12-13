@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 use crate::pg_replicate::conversions::table_row::TableRow;
 use crate::Result;
 use moonlink::row::RowValue;
-use moonlink::{BatchIdCounter, ColumnStoreBuffer, DiskSliceWriterConfig, MooncakeTableConfig};
+use moonlink::{ColumnBatchBuilder, DiskSliceWriterConfig, MooncakeTableConfig};
 
 /// Configuration for initial-copy Parquet writing.
 #[derive(Clone, Debug)]
@@ -87,43 +87,32 @@ impl SharedBatchReceiver {
     }
 }
 
-/// A batch builder that accumulates TableRow values from PG copy and produces RecordBatches.
-///
-/// Reuses moonlink::ColumnStoreBuffer to avoid duplicating Arrow builder logic.
-/// Converts PG TableRow cells to RowValue and delegates to the internal buffer.
+/// COPY is append-only. Hand each completed batch to the writer without
+/// keeping a second reference to every column for the lifetime of the shard.
 pub struct ArrowBatchBuilder {
-    buffer: ColumnStoreBuffer,
+    buffer: ColumnBatchBuilder,
 }
 
 impl ArrowBatchBuilder {
     pub fn new(schema: Arc<Schema>, max_rows: usize) -> Self {
-        let batch_id_counter = Arc::new(BatchIdCounter::new(false)); // Temporary instance of batch id counter
-        let buffer = ColumnStoreBuffer::new(schema, max_rows, batch_id_counter);
-        Self { buffer }
+        Self {
+            buffer: ColumnBatchBuilder::new(schema, max_rows),
+        }
     }
 
-    /// Append a TableRow from PG copy. Returns an immediately-finished
-    /// RecordBatch if the buffer is full, otherwise None.
     pub fn append_table_row(&mut self, table_row: TableRow) -> Result<Option<RecordBatch>> {
-        // Convert TableRow cells to RowValue
-        let row_values: Vec<RowValue> = table_row
-            .values
-            .into_iter()
-            .map(|cell| cell.into())
-            .collect();
-
-        let (_batch_id, _row_offset, finished_batch) =
-            self.buffer.append_initial_copy_row(row_values)?;
-
-        Ok(finished_batch.map(|(_, batch)| batch.as_ref().clone()))
+        let batch = if self.buffer.is_full() {
+            self.finish()?
+        } else {
+            None
+        };
+        self.buffer
+            .append(table_row.values.into_iter().map(RowValue::from))?;
+        Ok(batch)
     }
 
-    /// Finish the current batch and return a RecordBatch.
     pub fn finish(&mut self) -> Result<Option<RecordBatch>> {
-        Ok(self
-            .buffer
-            .finalize_current_batch()?
-            .map(|(_, batch)| (*batch).clone()))
+        Ok(self.buffer.finish()?)
     }
 }
 
@@ -262,6 +251,21 @@ mod tests {
         drop(rx); // close receiver
         let res = tx.send(make_batch(&[1])).await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn copy_reader_releases_finished_columns() {
+        let mut builder = ArrowBatchBuilder::new(int32_schema(), 1);
+        for i in 0..256 {
+            let row = TableRow {
+                values: vec![Cell::I32(i)],
+            };
+            if let Some(batch) = builder.append_table_row(row).unwrap() {
+                let column = Arc::downgrade(batch.column(0));
+                drop(batch);
+                assert!(column.upgrade().is_none(), "reader retained batch {i}");
+            }
+        }
     }
 
     #[test]

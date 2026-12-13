@@ -1,7 +1,6 @@
 use crate::pg_replicate::clients::postgres::ReplicationClient;
 use crate::pg_replicate::initial_copy_writer::{
-    create_batch_channel, ArrowBatchBuilder, InitialCopyWriterConfig, ParquetFileWriter,
-    SharedBatchReceiver,
+    create_batch_channel, InitialCopyWriterConfig, ParquetFileWriter, SharedBatchReceiver,
 };
 use crate::pg_replicate::postgres_source::PostgresSource;
 use crate::pg_replicate::postgres_source::PostgresSourceError;
@@ -83,10 +82,6 @@ pub async fn copy_table_stream(
 
     // Create batch channel for RecordBatches
     let (batch_tx, batch_rx) = create_batch_channel(writer_cfg.batch_channel_capacity);
-
-    // Create Arrow batch builder
-    let mut batch_builder =
-        ArrowBatchBuilder::new(arrow_schema.clone(), writer_cfg.max_rows_per_batch);
 
     // Create shared receiver and spawn N Parquet writer tasks
     let shared_rx = SharedBatchReceiver::new(batch_rx);

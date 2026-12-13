@@ -170,59 +170,14 @@ pub enum CompositeParseError {
 impl TextFormatConverter {
     pub fn is_supported_type(typ: &Type) -> bool {
         match typ.kind() {
-            Kind::Simple => matches!(
-                *typ,
-                Type::BOOL
-                    | Type::BOOL_ARRAY
-                    | Type::CHAR
-                    | Type::BPCHAR
-                    | Type::VARCHAR
-                    | Type::NAME
-                    | Type::TEXT
-                    | Type::CHAR_ARRAY
-                    | Type::BPCHAR_ARRAY
-                    | Type::VARCHAR_ARRAY
-                    | Type::NAME_ARRAY
-                    | Type::TEXT_ARRAY
-                    | Type::INT2
-                    | Type::INT2_ARRAY
-                    | Type::INT4
-                    | Type::INT4_ARRAY
-                    | Type::INT8
-                    | Type::INT8_ARRAY
-                    | Type::FLOAT4
-                    | Type::FLOAT4_ARRAY
-                    | Type::FLOAT8
-                    | Type::FLOAT8_ARRAY
-                    | Type::NUMERIC
-                    | Type::NUMERIC_ARRAY
-                    | Type::BYTEA
-                    | Type::BYTEA_ARRAY
-                    | Type::DATE
-                    | Type::DATE_ARRAY
-                    | Type::TIME
-                    | Type::TIME_ARRAY
-                    | Type::TIMESTAMP
-                    | Type::TIMESTAMP_ARRAY
-                    | Type::TIMESTAMPTZ
-                    | Type::TIMESTAMPTZ_ARRAY
-                    | Type::UUID
-                    | Type::UUID_ARRAY
-                    | Type::JSON
-                    | Type::JSON_ARRAY
-                    | Type::JSONB
-                    | Type::JSONB_ARRAY
-                    | Type::OID
-                    | Type::OID_ARRAY
-            ),
-            // Arrays (all Kind::Array, so not matched above) are parsed when their element type
-            // is: the types above each have an array arm, composites are parsed element-wise.
-            // Composites need every field to be supported.
+            // Every supported scalar has a corresponding array decoder. Some
+            // catalog types (oidvector, int2vector) also advertise Kind::Array
+            // but use a different text format, so check the array OID too.
+            Kind::Simple => Self::array_of_element(typ).is_some(),
             Kind::Array(inner) => match inner.kind() {
-                // Parsed as an array of the base type (or of text), which needs one built in.
-                Kind::Domain(_) | Kind::Enum(_) => Self::array_of_element(inner)
-                    .is_some_and(|array| Self::is_supported_type(&array)),
-                _ => Self::is_supported_type(inner),
+                Kind::Composite(_) => Self::is_supported_type(inner),
+                Kind::Domain(_) | Kind::Enum(_) => Self::array_of_element(inner).is_some(),
+                _ => Self::array_of_element(inner).as_ref() == Some(typ),
             },
             Kind::Composite(fields) => fields.iter().all(|f| Self::is_supported_type(f.type_())),
             Kind::Domain(base) => Self::is_supported_type(base),
@@ -473,7 +428,7 @@ impl TextFormatConverter {
                     }
                 }
             }
-            let val = if !val_quoted && val_str.to_lowercase() == "null" {
+            let val = if !val_quoted && val_str.eq_ignore_ascii_case("null") {
                 None
             } else {
                 parse(&val_str)?
@@ -490,7 +445,7 @@ impl TextFormatConverter {
     ///
     /// PostgreSQL composite types are represented as `(field1,field2,...)` where:
     /// - Fields are comma-separated
-    /// - NULL values are represented as empty or the literal 'null' (case-insensitive)
+    /// - NULL fields are empty and unquoted
     /// - Quoted values preserve all characters including commas and parentheses
     /// - Escaped characters within quotes are handled with backslash
     /// - Don't split on commas inside quotes
@@ -516,7 +471,8 @@ impl TextFormatConverter {
         let mut val_quoted = false;
         let mut chars = inner.chars().peekable();
         let mut field_iter = fields.iter();
-        let mut done = inner.is_empty();
+        // A single NULL attribute and a zero-field composite both print as ().
+        let mut done = inner.is_empty() && fields.is_empty();
 
         while !done {
             loop {
@@ -616,6 +572,36 @@ impl TextFormatConverter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_validation_requires_an_actual_decoder() {
+        for typ in [
+            Type::INT2_VECTOR,
+            Type::OID_VECTOR,
+            Type::INT2_VECTOR_ARRAY,
+            Type::OID_VECTOR_ARRAY,
+            Type::INET,
+            Type::TIMETZ,
+            Type::INTERVAL,
+        ] {
+            assert!(!TextFormatConverter::is_supported_type(&typ), "{typ}");
+        }
+        assert!(TextFormatConverter::is_supported_type(&Type::INT2_ARRAY));
+        assert!(TextFormatConverter::is_supported_type(&Type::OID_ARRAY));
+    }
+
+    #[test]
+    fn single_null_composite_field_is_not_empty_text() {
+        let fields = [tokio_postgres::types::Field::new("v".into(), Type::TEXT)];
+        assert_eq!(
+            TextFormatConverter::parse_composite("()", &fields).unwrap(),
+            Cell::Composite(vec![Cell::Null])
+        );
+        assert_eq!(
+            TextFormatConverter::parse_composite(r#"("")"#, &fields).unwrap(),
+            Cell::Composite(vec![Cell::String(String::new())])
+        );
+    }
 
     #[test]
     fn arrays_that_are_not_one_dimensional_are_rejected() {
