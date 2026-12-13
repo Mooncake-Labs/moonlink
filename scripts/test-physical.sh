@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # Run against disposable primaries only. No existing DATABASE_URL is used.
 set -euo pipefail
+tests=(cargo test --locked -p moonlink_connectors --features physical-integration)
+if [[ "${1:-}" == "--stress" ]]; then
+    shift
+    tests+=(--test physical_stress)
+    if [[ "${PHYSICAL_STRESS_DEBUG:-0}" != 1 ]]; then tests+=(--release); fi
+    args=(-- --ignored --nocapture)
+    export MOONLINK_DISPOSABLE_STRESS=1
+    if (( $# == 0 )); then set -- 17; fi
+else
+    tests+=(--lib)
+    args=(physical_test::)
+fi
 if (( $# == 0 )); then
     set -- 14 15 16 17 18 19
 fi
@@ -23,10 +35,10 @@ test_version() (
     docker exec -u postgres "$id" psql -c "CREATE EXTENSION pageinspect; SELECT version(), current_setting('wal_level')"
     address="$(docker port "$id" 5432/tcp)"
     export DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@$address/postgres?sslmode=disable"
-    cargo test --locked -p moonlink_connectors --lib --features physical-integration physical_test::
+    "${tests[@]}" "${args[@]}"
 )
 
-cargo test --locked -p moonlink_connectors --lib --features physical-integration --no-run
+"${tests[@]}" --no-run
 for version in "$@"; do
     echo "Running physical replication tests on PostgreSQL $version"
     test_version "$version"

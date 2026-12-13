@@ -6,6 +6,10 @@ on:
     paths:
       - 'src/moonlink_connectors/**'
       - 'src/moonlink/src/storage/mooncake_table/data_batches.rs'
+      - 'src/moonlink/src/table_handler.rs'
+      - 'src/moonlink/src/table_handler/errored_state_tests.rs'
+      - 'src/moonlink/src/table_notify.rs'
+      - 'Cargo.lock'
       - 'scripts/test-physical.sh'
       - '.github/workflows/physical_wal.yml'
 
@@ -26,9 +30,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: swatinem/rust-cache@v2
+      - name: Writer errors block replication progress
+        run: cargo test --locked -p moonlink --lib rejected_row_prevents_commit_and_slot_progress
       - name: Connector unit tests and executable
         run: >-
           cargo test --locked -p moonlink_connectors --lib --bins
           --features physical-integration -- --skip physical_test::
       - name: PostgreSQL 14 through 19 with wal_level=replica
         run: scripts/test-physical.sh
+      - name: Crash recovery, reconnect and Iceberg parity under load
+        env:
+          PHYSICAL_STRESS_DEBUG: "1"
+          PHYSICAL_STRESS_ROWS: "16384"
+        run: scripts/test-physical.sh --stress 17

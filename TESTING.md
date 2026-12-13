@@ -88,7 +88,22 @@ To use an existing **throwaway** primary, set `DATABASE_URL` with superuser acce
 cargo test --locked -p moonlink_connectors --lib --features physical-integration physical_test::
 ```
 
-The suite compares native values with COPY output and reads back the persisted Iceberg table after reopening the mirror. It checks Parquet rows with deletion vectors applied, commit ordering, rollback, savepoints, updates, external TOAST, replica restart and failure midway through a transaction. A checkpoint taken while another transaction is open must retain its replay position.
+The suite compares native values with COPY output and reads back the persisted Iceberg table after reopening the mirror. It checks Parquet rows with deletion vectors applied, commit ordering, rollback, savepoints, updates, external TOAST, supported page compression methods and failure midway through a streamed transaction. Recovery tests cover both an acknowledged open transaction and a crash after Iceberg publication but before the state commit.
+
+#### Stress and process recovery
+
+Run on a Unix host with Docker, Bash, OpenSSL, `ps`, `kill` and several GiB of free disk. The script starts a disposable primary, launches the real CLI, and removes the container on exit. The default release run inserts 270,000 rows with a 1 KiB value each in a single transaction. The number of rows must be at least 4,096. The verifier keeps the source values in its own process for an exact comparison.
+
+```sh
+scripts/test-physical.sh --stress 17
+PHYSICAL_STRESS_ROWS=1000000 scripts/test-physical.sh --stress 17
+PHYSICAL_STRESS_DISTINCT=1 scripts/test-physical.sh --stress 17
+PHYSICAL_STRESS_DEBUG=1 PHYSICAL_STRESS_ROWS=16384 scripts/test-physical.sh --stress 17
+```
+
+The default value repeats the key's MD5 digest 32 times. The distinct variant generates 32 different digests per row. Each run waits for durable physical slot feedback, kills the mirror with SIGKILL while a transaction is open, commits it offline, restarts, terminates the slot's walsender and checks automatic reconnection. Eight clients then execute 800 transactions with upserts, TOAST, savepoints, deletes and rollbacks. After SIGTERM the test reopens the warehouse, applies position deletes and deletion vectors, and compares every live key and value with PostgreSQL. Extra, duplicate, missing and mismatched rows fail the test.
+
+Reported times include source SQL, replication, Iceberg persistence and slot feedback. RSS is sampled from the CLI process. The SQLite file measurement excludes journal files and the warehouse. Use the same release build, host and data distribution for comparisons.
 
 ### Ingestion benchmark
 
