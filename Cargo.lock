@@ -2494,6 +2494,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "chrono",
+ "crc32c",
  "futures",
  "iceberg",
  "moonlink",

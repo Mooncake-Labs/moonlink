@@ -73,6 +73,17 @@ Two rules for these suites:
 - **Use `cargo test`, not nextest.** The suites are serialized with `#[serial]`, which only works inside one
   test process. `scripts/test.sh` already does this.
 
+### Physical WAL integration
+
+The physical test runs separately from the local `pg` tier. It needs a throwaway primary with
+`wal_level=replica` or `logical`, a superuser, and a `pg_hba.conf` rule for physical replication from
+the test host. Set `DATABASE_URL` to that instance. The test creates a table and physical slots,
+forces a WAL segment switch, checks replay and feedback, and removes its fixtures.
+
+```sh
+cargo test -p moonlink_connectors --lib --features physical-integration physical_wal_replay
+```
+
 ## Tiers
 
 ### fast

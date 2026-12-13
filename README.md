@@ -76,6 +76,22 @@ raw deletes│              │   │              │
 
 Mirroring a table sets `REPLICA IDENTITY FULL` on the source table, so updates carry full old rows, including unchanged TOASTed columns.
 
+### Experimental physical WAL input
+
+For native WAL consumers, [`PhysicalStream`](src/moonlink_connectors/src/pg_replicate/physical.rs) streams cluster-wide WAL directly from a PostgreSQL walsender. It works with `wal_level=replica` or `logical`. The connection needs replication privileges and a matching `replication` entry in `pg_hba.conf`. Treat WAL as sensitive data from **every database** in the cluster.
+
+With `DATABASE_URL` set, run this short-lived metadata preview and write to a logged table in another session.
+
+```sh
+cargo run -p moonlink_connectors --example physical_wal
+```
+
+The preview uses a temporary slot and retains WAL until you stop it with Ctrl-C. The connector checks page headers, record chains and CRC32C, then returns each raw `XLogRecord` with its LSNs, transaction ID, resource manager, block references, encoded page images and data. The decoder recognizes PostgreSQL 14–19 page formats on little-endian servers with 8 KiB WAL pages and 8-byte alignment. It stops on corruption, an unsupported page format or a timeline change.
+
+For a restartable consumer, provision a dedicated physical slot with WAL reservation before obtaining a starting position. Use `PhysicalStream::resume(uri, slot, position)` with a known record boundary for that cluster and timeline. Persist `stream.position()` atomically with the output of `next_record()` before calling `acknowledge()`. On disconnect, reconnect with the persisted position. Monitor `pg_replication_slots.restart_lsn` and remove the dedicated slot when retiring the consumer.
+
+Physical records can describe uncommitted work and page changes. This API leaves heap reconstruction, TOAST, catalog mapping and transaction visibility to the consumer. Existing Iceberg mirrors still use logical replication.
+
 ## Read Path
 
 Moonlink commits data as **Iceberg v3 tables with deletion vectors** (filesystem catalog), which can be queried from any Iceberg-compatible engine.

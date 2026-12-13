@@ -5,6 +5,7 @@ pub mod conversions;
 pub mod initial_copy;
 pub mod initial_copy_writer;
 pub mod moonlink_sink;
+pub mod physical;
 pub mod postgres_source;
 pub mod source_fingerprint;
 pub mod table;
@@ -253,6 +254,11 @@ pub fn slot_name_for_database(database: &str) -> String {
     format!("{sanitized}_{:08x}", stable_hash32(database))
 }
 
+// Slot names are cluster-wide. Never terminate, advance, or drop a standby's slot
+// (or another database's logical slot) on the strength of its name alone.
+const LOGICAL_SLOT: &str =
+    "slot_type = 'logical' AND plugin = 'pgoutput' AND database = current_database()";
+
 /// Keep the slot name earlier releases derived from the connection string when such a slot
 /// already exists for this database, so upgrades keep replaying from it.
 async fn choose_slot_name(client: &Client, uri: &str, database: &str) -> Result<String> {
@@ -269,9 +275,8 @@ async fn choose_slot_name(client: &Client, uri: &str, database: &str) -> Result<
         return Ok(canonical);
     }
     let query = format!(
-        "SELECT 1 FROM pg_replication_slots WHERE slot_name = {} AND database = {};",
-        quote_literal(&legacy),
-        quote_literal(database)
+        "SELECT 1 FROM pg_replication_slots WHERE slot_name = {} AND {LOGICAL_SLOT};",
+        quote_literal(&legacy)
     );
     let legacy_exists = client
         .simple_query(&query)
@@ -308,7 +313,7 @@ async fn ensure_publication_exists(client: &Client) -> Result<()> {
 
 impl PostgresConnection {
     pub async fn new(uri: String) -> Result<Self> {
-        debug!(%uri, "initializing postgres connection");
+        debug!("initializing postgres connection");
 
         let tls = build_tls_connector().map_err(PostgresSourceError::from)?;
 
@@ -316,7 +321,7 @@ impl PostgresConnection {
             .await
             .map_err(PostgresSourceError::from)?;
 
-        debug!(%uri, "connected to postgres");
+        debug!("connected to postgres");
         tokio::spawn(
             async move {
                 if let Err(e) = connection.await {
@@ -335,7 +340,7 @@ impl PostgresConnection {
 
         // Preemptively terminate any stale backend holding this slot
         let terminate_query = format!(
-            "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = {};",
+            "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = {} AND {LOGICAL_SLOT};",
             quote_literal(&slot_name)
         );
         if let Err(e) = postgres_client.simple_query(&terminate_query).await {
@@ -773,14 +778,14 @@ impl PostgresConnection {
     pub async fn drop_replication_slot(&mut self) -> Result<()> {
         // First, terminate any active connections using this slot
         let terminate_query = format!(
-            "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = {};",
+            "SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = {} AND {LOGICAL_SLOT};",
             quote_literal(&self.slot_name)
         );
         self.run_control_query(&terminate_query).await?;
 
         // Then drop the replication slot. The terminated walsender may still hold it for a moment.
         let drop_query = format!(
-            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {};",
+            "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {} AND {LOGICAL_SLOT};",
             quote_literal(&self.slot_name)
         );
         const MAX_ATTEMPTS: u32 = 20;
@@ -1346,7 +1351,7 @@ pub async fn advance_unused_slot(uri: &str) -> Result<()> {
     client
         .simple_query(&format!(
             "SELECT pg_replication_slot_advance(slot_name, pg_current_wal_lsn()) \
-             FROM pg_replication_slots WHERE slot_name = {} AND NOT active;",
+             FROM pg_replication_slots WHERE slot_name = {} AND {LOGICAL_SLOT} AND NOT active;",
             quote_literal(&slot_name)
         ))
         .await

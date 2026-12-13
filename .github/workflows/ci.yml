@@ -579,9 +579,11 @@ jobs:
           echo "ERROR: PostgreSQL failed to start."
           exit 1
 
-      - name: Configure PostgreSQL for logical replication
+      - name: Configure PostgreSQL for logical and physical replication
         timeout-minutes: 2
         run: |
+          # Physical walsenders need a separate replication rule in the disposable CI cluster.
+          docker exec -u postgres postgres sh -c 'echo "host replication postgres samenet scram-sha-256" >> "$PGDATA/pg_hba.conf"'
           PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c "ALTER SYSTEM SET wal_level = 'logical';"
           PGPASSWORD=postgres psql -h localhost -p 5432 -U postgres -d postgres -c "SELECT pg_reload_conf();"
 
@@ -606,7 +608,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
         run: |
-          RUST_BACKTRACE=1 cargo test --package moonlink_connectors --lib --features connector-pg
+          RUST_BACKTRACE=1 cargo test --package moonlink_connectors --lib --features connector-pg,physical-integration
           RUST_BACKTRACE=1 cargo test --package moonlink_metadata_store --tests --features "test-utils storage-s3"
           RUST_BACKTRACE=1 cargo test --package moonlink_service --lib --features postgres-integration -- --nocapture
 

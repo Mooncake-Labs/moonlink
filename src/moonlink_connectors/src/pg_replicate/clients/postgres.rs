@@ -69,6 +69,9 @@ pub enum ReplicationClientError {
     #[error("not a valid PgLsn")]
     InvalidPgLsn,
 
+    #[error("slot {0} already exists and is not a pgoutput slot for this database")]
+    SlotConflict(String),
+
     #[error("failed to create slot")]
     FailedToCreateSlot,
 }
@@ -380,6 +383,22 @@ impl ReplicationClient {
         table_name: &TableName,
         publication: Option<&str>,
     ) -> Result<Vec<ColumnSchema>, ReplicationClientError> {
+        // PostgreSQL 14 publishes every column and has no pg_publication_rel.prattrs.
+        // Use the simple protocol here since this can be a replication connection.
+        let publication = if publication.is_some() {
+            let version = self
+                .postgres_client
+                .simple_query("SHOW server_version_num")
+                .await?
+                .into_iter()
+                .find_map(|msg| match msg {
+                    SimpleQueryMessage::Row(row) => row.get(0)?.parse::<u32>().ok(),
+                    _ => None,
+                });
+            publication.filter(|_| version.is_none_or(|v| v >= 150000))
+        } else {
+            None
+        };
         let (pub_cte, pub_pred) = if let Some(publication) = publication {
             (
                 format!(
@@ -944,7 +963,8 @@ impl ReplicationClient {
     /// confirmed_flush_lsn column of the pg_replication_slots table.
     async fn get_slot(&self, slot_name: &str) -> Result<Option<SlotInfo>, ReplicationClientError> {
         let query = format!(
-            r#"select confirmed_flush_lsn from pg_replication_slots where slot_name = {};"#,
+            "SELECT confirmed_flush_lsn, ({}) AS compatible FROM pg_replication_slots WHERE slot_name = {};",
+            crate::pg_replicate::LOGICAL_SLOT,
             quote_literal(slot_name)
         );
 
@@ -952,6 +972,9 @@ impl ReplicationClient {
 
         for res in &query_result {
             if let SimpleQueryMessage::Row(row) = res {
+                if row.get("compatible") != Some("t") {
+                    return Err(ReplicationClientError::SlotConflict(slot_name.to_owned()));
+                }
                 let confirmed_flush_lsn = row
                     .get("confirmed_flush_lsn")
                     .ok_or(ReplicationClientError::MissingColumn(
