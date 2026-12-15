@@ -1,6 +1,8 @@
 use crate::errored_tables::{self, ErroredTable};
+use crate::pg_replicate::physical::managed::{self, ManagedPhysical};
 use crate::pg_replicate::source_fingerprint;
 use crate::pg_replicate::table::SrcTableId;
+use crate::pg_replicate::table_init::TableComponents;
 use crate::pg_replicate::{PostgresConnection, SourceIdentity, RETRY_TASK_LIMIT};
 use crate::ReplicationConnection;
 use crate::{Error, Result};
@@ -93,6 +95,7 @@ impl PendingShutdowns {
 /// replication. A new replication will automatically be started when a
 /// table is added for a URI that is not currently being replicated.
 pub struct ReplicationManager {
+    physical: HashMap<MooncakeTableId, ManagedPhysical>,
     /// Maps from source key to replication connection.
     connections: HashMap<String, ReplicationConnection>,
     /// Maps every connection string seen so far to its source key.
@@ -121,6 +124,7 @@ pub struct ReplicationManager {
 impl ReplicationManager {
     pub fn new(table_base_path: String, object_storage_cache: ObjectStorageCache) -> Self {
         Self {
+            physical: HashMap::new(),
             connections: HashMap::new(),
             uri_keys: HashMap::new(),
             table_info: HashMap::new(),
@@ -251,6 +255,16 @@ impl ReplicationManager {
         Ok(replication_connection)
     }
 
+    pub fn check_new_table(&self, id: &MooncakeTableId) -> Result<()> {
+        if self.physical.contains_key(id)
+            || self.table_info.contains_key(id)
+            || self.errored_tables.contains_key(id)
+        {
+            return Err(Error::repl_duplicate_table(id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Add a table to be replicated from the given `uri`.
     ///
     /// If replication for this `uri` is not yet running a new replication
@@ -274,11 +288,25 @@ impl ReplicationManager {
     ) -> Result<Option<u64>> {
         debug!(%src_uri, table_name, "adding table through manager");
 
-        // Error handling: don't allow duplicate mooncake table id be registered.
-        if self.table_info.contains_key(&mooncake_table_id)
-            || self.errored_tables.contains_key(&mooncake_table_id)
-        {
-            return Err(Error::repl_duplicate_table(mooncake_table_id.to_string()));
+        self.check_new_table(&mooncake_table_id)?;
+        if let Some(slot) = &moonlink_table_config.physical_slot {
+            let components = TableComponents {
+                read_state_filepath_remap,
+                object_storage_cache: self.object_storage_cache.clone(),
+                moonlink_table_config: moonlink_table_config.clone(),
+            };
+            let mirror = ManagedPhysical::start(
+                &self.table_base_path,
+                src_uri,
+                slot,
+                table_name,
+                components,
+                is_recovery,
+            )
+            .await?;
+            self.physical.insert(mooncake_table_id, mirror);
+            // PhysicalMirror checkpoints its seed before returning.
+            return Ok(None);
         }
 
         let key = self.source_key(src_uri).await?;
@@ -351,7 +379,9 @@ impl ReplicationManager {
         let placeholders: Vec<(MooncakeTableId, String)> = self
             .errored_tables
             .iter()
-            .filter(|(_, errored)| self.uri_matches_key(&errored.src_uri, key))
+            .filter(|(_, errored)| {
+                errored.physical_slot.is_none() && self.uri_matches_key(&errored.src_uri, key)
+            })
             .map(|(id, errored)| (id.clone(), errored.src_table_name.clone()))
             .collect();
         if placeholders.is_empty() {
@@ -436,6 +466,12 @@ impl ReplicationManager {
         placeholders
     }
 
+    pub fn is_physical_placeholder(&self, id: &MooncakeTableId) -> bool {
+        self.errored_tables
+            .get(id)
+            .is_some_and(|e| e.physical_slot.is_some())
+    }
+
     /// Whether a replication connection is open for the source `key`.
     pub fn has_connection(&self, key: &str) -> bool {
         self.connections.contains_key(key)
@@ -503,8 +539,8 @@ impl ReplicationManager {
     /// must be neither advanced nor dropped meanwhile.
     fn pending_mirror_needs_slot(&self, key: &str) -> bool {
         self.pending_recoveries
-            .values()
-            .any(|uri| self.uri_matches_key(uri, key))
+            .iter()
+            .any(|(id, uri)| !self.is_physical_placeholder(id) && self.uri_matches_key(uri, key))
     }
 
     /// Hold the slot of every connection whose database has a pending mirror; release the rest.
@@ -600,6 +636,26 @@ impl ReplicationManager {
     /// If the table is not tracked, logs a message and returns successfully.
     /// Return whether the table is tracked by moonlink.
     pub async fn drop_table(&mut self, mooncake_table_id: &MooncakeTableId) -> Result<bool> {
+        if let Some(mirror) = self.physical.get_mut(mooncake_table_id) {
+            mirror.remove(&self.table_base_path).await?;
+            self.physical.remove(mooncake_table_id);
+            return Ok(true);
+        }
+        if let Some(errored) = self.errored_tables.get(mooncake_table_id) {
+            if let Some(slot) = &errored.physical_slot {
+                managed::cleanup(
+                    &self.table_base_path,
+                    &errored.src_uri,
+                    slot,
+                    Some(&errored.iceberg_table_config),
+                )
+                .await?;
+                self.errored_tables.remove(mooncake_table_id);
+                self.pending_recoveries.remove(mooncake_table_id);
+                errored_tables::remove_marker(&self.table_base_path, mooncake_table_id).await;
+                return Ok(true);
+            }
+        }
         if let Some(errored) = self.errored_tables.remove(mooncake_table_id) {
             self.pending_recoveries.remove(mooncake_table_id);
             self.refresh_slot_holds();
@@ -644,6 +700,9 @@ impl ReplicationManager {
         &self,
         mooncake_table_id: &MooncakeTableId,
     ) -> Result<Arc<ReadStateManager>> {
+        if let Some(mirror) = self.physical.get(mooncake_table_id) {
+            return Ok(mirror.handles.borrow().reader.clone());
+        }
         self.check_not_errored(mooncake_table_id)?;
         let (src_table_id, connection) = self.get_replication_connection(mooncake_table_id)?;
         Ok(connection.get_table_reader(mooncake_table_id, src_table_id))
@@ -652,25 +711,28 @@ impl ReplicationManager {
     pub fn get_table_state_reader(
         &self,
         mooncake_table_id: &MooncakeTableId,
-    ) -> Result<&TableStatusReader> {
+    ) -> Result<TableStatusReader> {
+        if let Some(mirror) = self.physical.get(mooncake_table_id) {
+            return Ok(mirror.handles.borrow().status.clone());
+        }
         self.check_not_errored(mooncake_table_id)?;
         let (src_table_id, connection) = self.get_replication_connection(mooncake_table_id)?;
-        Ok(connection.get_table_status_reader(mooncake_table_id, src_table_id))
+        Ok(connection
+            .get_table_status_reader(mooncake_table_id, src_table_id)
+            .clone())
     }
 
     /// Return mapping from mooncake table id to its table status readers.
-    pub fn get_table_status_readers(&self) -> HashMap<MooncakeTableId, &TableStatusReader> {
-        let mut table_state_readers = HashMap::with_capacity(self.connections.len());
-        for (_, (src_uri, _)) in self.table_info.iter() {
-            let cur_repl_conn = self.connections.get(src_uri).unwrap_or_else(|| {
-                panic!("replication connection with uri {src_uri} should exist.")
-            });
-
-            let table_status_readers = cur_repl_conn.get_table_status_readers();
-            for (cur_mooncake_table_id, cur_table_status_reader) in table_status_readers.into_iter()
-            {
-                // Multiple mooncake tables could reference to one single replication connection, so duplicate key expected.
-                table_state_readers.insert(cur_mooncake_table_id, cur_table_status_reader);
+    pub fn get_table_status_readers(&self) -> HashMap<MooncakeTableId, TableStatusReader> {
+        let mut table_state_readers =
+            HashMap::with_capacity(self.table_info.len() + self.physical.len());
+        for (id, mirror) in &self.physical {
+            table_state_readers.insert(id.clone(), mirror.handles.borrow().status.clone());
+        }
+        // Visit a shared logical source once, even when it serves many mirrors.
+        for connection in self.connections.values() {
+            for (id, reader) in connection.get_table_status_readers() {
+                table_state_readers.insert(id, reader.clone());
             }
         }
         table_state_readers
@@ -683,6 +745,14 @@ impl ReplicationManager {
         mooncake_table_id: &MooncakeTableId,
         status: &watch::Receiver<TableStatus>,
     ) -> bool {
+        if let Some(mirror) = self.physical.get(mooncake_table_id) {
+            return mirror
+                .handles
+                .borrow()
+                .events
+                .subscribe_table_status()
+                .same_channel(status);
+        }
         let Some((uri, src_table_id)) = self.table_info.get(mooncake_table_id) else {
             return false;
         };
@@ -699,7 +769,10 @@ impl ReplicationManager {
     pub fn get_table_event_manager(
         &mut self,
         mooncake_table_id: &MooncakeTableId,
-    ) -> Result<&mut TableEventManager> {
+    ) -> Result<TableEventManager> {
+        if let Some(mirror) = self.physical.get(mooncake_table_id) {
+            return Ok(mirror.handles.borrow().events.request_handle());
+        }
         self.check_not_errored(mooncake_table_id)?;
         let (uri, src_table_id) = self
             .table_info
@@ -710,13 +783,23 @@ impl ReplicationManager {
             .get_mut(uri)
             // Directly panic: table connection uri existence here is an invariant.
             .unwrap_or_else(|| panic!("connection {uri} not found"));
-        Ok(connection.get_table_event_manager(mooncake_table_id, *src_table_id))
+        Ok(connection
+            .get_table_event_manager(mooncake_table_id, *src_table_id)
+            .request_handle())
     }
 
     /// Gracefully shutdown a replication connection by its URI.
     /// If postgres drop all is false, then we will not drop the PostgreSQL publication and replication slot,
     /// which allows for recovery from the PostgreSQL replication slot.
     pub fn shutdown_connection(&mut self, uri: &str, postgres_drop_all: bool) {
+        self.physical.retain(|_, mirror| {
+            if mirror.uri == uri {
+                mirror.shutdown(postgres_drop_all);
+                false
+            } else {
+                true
+            }
+        });
         if let Some(key) = self.uri_keys.get(uri).cloned() {
             self.shutdown_connection_by_key(&key, postgres_drop_all);
         }

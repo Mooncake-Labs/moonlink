@@ -3,6 +3,7 @@
 mod decoder;
 mod heap;
 pub use heap::{HeapChange, HeapSchema};
+pub mod managed;
 mod mirror;
 mod record;
 mod reorder;

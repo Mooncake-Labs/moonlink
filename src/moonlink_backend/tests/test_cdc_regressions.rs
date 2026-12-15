@@ -28,6 +28,7 @@ const DB: &str = "cdc-regressions";
 fn table_config(tmp: &TempDir) -> String {
     let root = tmp.path().to_str().unwrap().to_string();
     let cfg = TableConfig {
+        replication: Default::default(),
         mooncake_config: MooncakeConfig {
             mem_slice_bytes: None,
             skip_index_merge: true,

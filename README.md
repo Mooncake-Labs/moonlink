@@ -12,7 +12,7 @@ Postgres-to-Iceberg mirroring engine for pg_mooncake
 
 ## Overview
 
-Moonlink is the engine behind [`pg_mooncake`](https://github.com/Mooncake-Labs/pg_mooncake): it mirrors Postgres tables into Iceberg (columnstore) tables via logical replication, **without** separate maintenance and compaction jobs.
+Moonlink powers [`pg_mooncake`](https://github.com/Mooncake-Labs/pg_mooncake). It mirrors PostgreSQL tables into Iceberg using physical WAL or logical replication and handles maintenance and compaction internally.
 
 It runs inside a Postgres background worker started by pg_mooncake and is controlled over a unix socket (`moonlink_rpc`). Moonlink buffers, caches, and indexes data so Iceberg tables stay read-optimized.
 
@@ -72,13 +72,34 @@ raw deletes│              │   │              │
 
 ## Write Path
 
-**PostgreSQL CDC**: tables are initially copied, then kept in sync via logical replication with millisecond-level latency. The source Postgres needs `wal_level = logical`.
+### Using pg_mooncake with physical WAL
 
-Mirroring a table sets `REPLICA IDENTITY FULL` on the source table, so updates carry full old rows, including unchanged TOASTed columns.
+With `wal_level=replica`, a pg_mooncake worker built against this branch automatically uses physical replication for new mirrors. The usual SQL interface works without a publication, logical decoding or a replica identity change. A released pg_mooncake package may bundle an older Moonlink. See [how to build and test the embedded worker](TESTING.md#embedded-pg_mooncake).
 
-### Physical PostgreSQL to Iceberg replication (experimental)
+On the source database, install `pageinspect` before seeding a nonempty heap. For a local source named `public.events`, run the following SQL.
 
-The `moonlink-physical` executable mirrors one permanent PostgreSQL heap into a local Iceberg warehouse. It uses native physical WAL with `wal_level=replica` or `logical` and needs no publication or replica identity change. The existing Moonlink service and its table-management API use logical replication by default.
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_mooncake CASCADE;
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+CALL mooncake.create_table('events_mirror', 'events');
+SELECT * FROM events_mirror;
+SELECT slot_name, slot_type, active, restart_lsn FROM pg_replication_slots;
+```
+
+The optional top-level `replication` field in the table configuration accepts `auto` (default), `physical` or `logical`. In auto mode the source setting chooses the engine. Sources with `wal_level=logical` keep the existing pgoutput behavior, including setting `REPLICA IDENTITY FULL`. To force physical replication on such a server, pass the option at creation.
+
+```sql
+CALL mooncake.create_table('events_physical', 'events', NULL, '{"replication":"physical"}');
+```
+
+- Each physical mirror uses one WAL sender and a dedicated persistent slot named `moonlink_physical_<uuid>`. Allow enough `max_replication_slots` and `max_wal_senders`. Every stream receives cluster-wide WAL, so bandwidth and decoding costs grow with the number of mirrors.
+- The worker saves the slot identity in its metadata and keeps the corresponding SQLite checkpoint under `<mooncake.data_directory>/physical/<slot>/`. Keep this directory and its sidecar files together. Reconnect and recovery reuse that slot and checkpoint. Missing state or unsupported WAL stops replication. Monitor retained WAL using `restart_lsn`, including when a mirror has failed.
+- SQL scans can see committed buffered changes before an Iceberg checkpoint. `CALL mooncake.create_snapshot('events_mirror')` requests persistence. `DROP TABLE events_mirror` releases its slot and removes the mirror state and Iceberg data.
+- Existing logical mirrors stay logical on recovery. To migrate one, create a new physical mirror while the old one is still running, validate it, move readers, and retire the old mirror before lowering the source WAL level. A physical mirror never falls back to logical decoding.
+
+### Standalone physical PostgreSQL to Iceberg replication (experimental)
+
+The `moonlink-physical` executable mirrors one permanent PostgreSQL heap into a local Iceberg warehouse. Its operator provides the slot and directory. The source requirements and decoder limits below also apply to service-managed physical mirrors.
 
 Use a dedicated physical slot and a private local directory for each mirror. The source needs physical replication access in `pg_hba.conf`, SQL catalog access including `pg_control_system()` and `pg_control_checkpoint()`, and permission to lock and read the source and its TOAST table. Seeding a nonempty table uses the `pageinspect` extension and its privileged `get_raw_page` function. Treat the connection as privileged. It receives WAL from **every database** in the cluster.
 
@@ -104,7 +125,7 @@ Embedded callers can take a live reader with `let reader = mirror.reader();` bef
 
 The physical mirror checks for buffered changes every 40 ms. A scan combines committed buffered rows with existing files and applies deletions. Pending transactions stay private until PostgreSQL commits them. The [freshness test](TESTING.md#buffered-read-freshness) targets 200 ms at p99 from PostgreSQL commit acknowledgement to a scan returning the row. WAL lag, large transactions, slow storage and query cost affect that latency.
 
-This interface is in-process. The standalone CLI publishes Iceberg files and does not expose a Moonlink service socket. Direct Iceberg readers see published snapshots.
+The service exposes these reads to pg_mooncake through the existing Moonlink socket. The standalone CLI only publishes Iceberg files. Direct Iceberg readers see published snapshots.
 
 #### Operation and recovery
 
@@ -158,7 +179,7 @@ cargo nextest run --lib --workspace              # unit tests
 cargo test -p moonlink_rpc -p moonlink_table_metadata --tests
 cargo test -p moonlink --test scan_payload_order
 
-# Postgres-backed tests need a Postgres with wal_level=logical.
+# The logical compatibility tests use wal_level=logical. The physical suite uses scripts/test-physical.sh.
 # They share one replication slot, so run them with cargo test (one process), not nextest.
 export DATABASE_URL=postgresql://<user>:<password>@localhost:5432/postgres
 cargo test -p moonlink_connectors --lib --features connector-pg
@@ -179,9 +200,9 @@ A query at an LSN (and `mooncake.create_snapshot`) first waits until replication
 >
 > If you upgraded without these steps, drop and re-create every mirror. Until the old WAL directory, `$PGDATA/pg_mooncake/_wal`, is deleted, Moonlink logs a warning at startup naming the mirrors that have files in it. Delete it once every mirror is snapshotted or re-created; dropping a mirror no longer removes its part of it.
 
-Moonlink acknowledges the Postgres replication slot only up to changes that every mirror has persisted in Iceberg. After a restart or a dropped replication connection, Postgres re-sends everything after that point, and Moonlink skips what it had already applied.
+For logical replication, Moonlink acknowledges the shared Postgres replication slot only up to changes that every mirror has persisted in Iceberg. After a restart or a dropped replication connection, Postgres re-sends everything after that point, and Moonlink skips what it had already applied.
 
-**WAL retention on the source.** Postgres keeps WAL until every mirror has persisted the changes in it:
+**WAL retention for logical mirrors.** Postgres keeps WAL until every mirror has persisted the changes in it.
 - A mirror that is being written persists at least every 5 minutes or so (a forced snapshot every 300 s), sooner when enough rows accumulate.
 - A mirror with no new changes, including an empty one, does not hold WAL back.
 - A mirror in the errored state does not hold WAL back either, even when it is the only mirror of its database. It no longer follows its source; drop and re-create it, which copies the table afresh. Moonlink logs a warning naming the errored mirrors about once a minute until then.
@@ -204,7 +225,7 @@ This version also deletes Iceberg files that neither the current version nor the
 
 If the disk fills up, mirrors stop advancing instead of failing: flushes and Iceberg commits are retried (at most every minute) until space is available, and files of failed attempts are removed. Changes that wait for disk space are held in memory, so a mirror is marked out of sync once a flush cannot be written for 30 minutes, or sooner, once more than 512 MiB of changes are waiting, counted over all mirrors together (busy mirrors on a full disk would otherwise grow the Postgres background worker until it is killed for memory); then the mirror holding the most of them is marked out of sync, and the others keep waiting. A mirror that is marked out of sync or dropped releases its waiting changes at once. Postgres keeps the unconfirmed changes in `pg_wal` meanwhile.
 
-## What mirrors do not follow
+## Logical replication limits
 
 A mirror that can no longer follow its source table enters the errored state: queries on it fail with a message that names the reason, every other mirror keeps replicating, and the remedy is always to drop the mirror and then create it again (`CALL mooncake.create_table(...)`); creating a new mirror of the same table while the errored one still exists is refused. An errored mirror stays errored across restarts.
 

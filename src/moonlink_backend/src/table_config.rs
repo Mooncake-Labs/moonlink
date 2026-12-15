@@ -87,9 +87,21 @@ impl MooncakeConfig {
     }
 }
 
+/// Selection for a new mirror. Recovery uses the stored slot instead.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplicationMode {
+    #[default]
+    Auto,
+    Physical,
+    Logical,
+}
+
 /// Mooncake table configuration specified at creation.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TableConfig {
+    #[serde(default)]
+    pub replication: ReplicationMode,
     /// Mooncake table configuration.
     #[serde(rename = "mooncake")]
     #[serde(default)]
@@ -139,6 +151,7 @@ impl TableConfig {
         }
 
         let config = MoonlinkTableConfig {
+            physical_slot: None,
             mooncake_table_config: self
                 .mooncake_config
                 .take_as_mooncake_table_config(temp_files_dir)?,
@@ -160,11 +173,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_replication_modes_and_unknown_modes() {
+        for (name, mode) in [
+            ("physical", ReplicationMode::Physical),
+            ("logical", ReplicationMode::Logical),
+            ("auto", ReplicationMode::Auto),
+        ] {
+            let text = format!(r#"{{"replication":"{name}"}}"#);
+            assert_eq!(
+                TableConfig::from_json_or_default(&text, "/tmp")
+                    .unwrap()
+                    .replication,
+                mode
+            );
+        }
+        assert!(TableConfig::from_json_or_default(r#"{"replication":"typo"}"#, "/tmp").is_err());
+    }
+
+    #[test]
     fn test_table_config_from_empty_json() {
         let actual_table_config =
             TableConfig::from_json_or_default("{}", /*default_table_directory=*/ "/tmp/path")
                 .unwrap();
         let expected_table_config = TableConfig {
+            replication: ReplicationMode::Auto,
             mooncake_config: MooncakeConfig {
                 mem_slice_bytes: None,
                 skip_index_merge: false,
@@ -213,6 +245,7 @@ mod tests {
         )
         .unwrap();
         let expected_table_config = TableConfig {
+            replication: ReplicationMode::Auto,
             mooncake_config: MooncakeConfig {
                 mem_slice_bytes: None,
                 skip_index_merge: true,
@@ -268,6 +301,7 @@ mod tests {
         )
         .unwrap();
         let expected_table_config = TableConfig {
+            replication: ReplicationMode::Auto,
             mooncake_config: MooncakeConfig {
                 mem_slice_bytes: None,
                 skip_index_merge: true,
@@ -343,6 +377,7 @@ mod tests {
         )
         .unwrap();
         let expected_table_config = TableConfig {
+            replication: ReplicationMode::Auto,
             mooncake_config: MooncakeConfig {
                 mem_slice_bytes: None,
                 skip_index_merge: true,

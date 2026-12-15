@@ -10,6 +10,7 @@ use crate::Result;
 use arrow_schema::Schema;
 use tokio::sync::RwLock;
 
+#[derive(Clone)]
 pub struct TableStatusReader {
     /// Iceberg warehouse location.
     iceberg_warehouse_location: String,

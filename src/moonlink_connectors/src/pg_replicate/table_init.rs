@@ -28,6 +28,7 @@ pub fn get_next_table_id() -> u32 {
 }
 
 /// Components required to create a mooncake table.
+#[derive(Clone)]
 pub struct TableComponents {
     /// Functor used to remap filepaths at read state.
     pub read_state_filepath_remap: ReadStateFilepathRemap,
@@ -236,6 +237,7 @@ mod tests {
         mooncake_table_config.append_only = false;
         mooncake_table_config.row_identity = IdentityProp::FullRow;
         let moonlink_table_config = MoonlinkTableConfig {
+            physical_slot: None,
             mooncake_table_config,
             iceberg_table_config: IcebergTableConfig {
                 namespace: vec!["db".to_string()],

@@ -150,7 +150,12 @@ pub(super) async fn recover_all_tables(
             table: cur_metadata_entry.table.clone(),
         };
         recovered_table_ids.push(mooncake_table_id.clone());
+        let physical_slot = cur_metadata_entry
+            .moonlink_table_config
+            .physical_slot
+            .clone();
         let errored_table = |message: String| ErroredTable {
+            physical_slot: physical_slot.clone(),
             message,
             iceberg_table_config: cur_metadata_entry
                 .moonlink_table_config
@@ -173,7 +178,10 @@ pub(super) async fn recover_all_tables(
                 .await;
             continue;
         }
-        unique_uris.insert(cur_metadata_entry.src_table_uri.clone());
+        // Physical mirrors have independent slots and start during registration.
+        if physical_slot.is_none() {
+            unique_uris.insert(cur_metadata_entry.src_table_uri.clone());
+        }
         let failed = errored_table(String::new());
         if let Err(e) = recover_isolated(recover_table(
             cur_metadata_entry.clone(),
@@ -291,12 +299,25 @@ pub(crate) fn retry_pending_recoveries(
                     return;
                 };
                 // Cheap reachability check, so an unreachable source never holds the lock.
-                let reachable = tokio::time::timeout(
-                    PENDING_RECOVERY_PROBE_TIMEOUT,
-                    moonlink_connectors::pg_replicate::SourceIdentity::identify(
-                        &retry.metadata_entry.src_table_uri,
-                    ),
-                )
+                let reachable = tokio::time::timeout(PENDING_RECOVERY_PROBE_TIMEOUT, async {
+                    let uri = &retry.metadata_entry.src_table_uri;
+                    if retry
+                        .metadata_entry
+                        .moonlink_table_config
+                        .physical_slot
+                        .is_some()
+                    {
+                        moonlink_connectors::pg_replicate::physical::managed::default_to_physical(
+                            uri,
+                        )
+                        .await
+                        .map(|_| ())
+                    } else {
+                        moonlink_connectors::pg_replicate::SourceIdentity::identify(uri)
+                            .await
+                            .map(|_| ())
+                    }
+                })
                 .await
                 .is_ok_and(|identified| identified.is_ok());
                 let given_up = started.elapsed() >= PENDING_RECOVERY_LIMIT;
@@ -338,6 +359,14 @@ pub(crate) fn retry_pending_recoveries(
                     Ok(()) => {
                         info!(%table, "mirror restored");
                         manager.end_retry(retry.mooncake_table_id, None).await;
+                        if retry
+                            .metadata_entry
+                            .moonlink_table_config
+                            .physical_slot
+                            .is_some()
+                        {
+                            continue;
+                        }
                         // At startup no mirror of this source may have been restored, so nothing
                         // started streaming yet.
                         if let Err(e) = manager
@@ -410,11 +439,13 @@ pub(crate) fn watch_placeholders(
             if !pending_names.is_empty() {
                 warn!(mirrors = ?pending_names, "mirrors not available yet are retried; their databases' slots are held, so the source retains WAL meanwhile");
             } else {
+                let guard = manager.read().await;
                 let uris: HashSet<String> = placeholders
                     .iter()
-                    .filter(|(_, _, pending)| !*pending)
+                    .filter(|(id, _, pending)| !*pending && !guard.is_physical_placeholder(id))
                     .map(|(_, uri, _)| uri.clone())
                     .collect();
+                drop(guard);
                 for uri in uris {
                     let Ok(identity) =
                         moonlink_connectors::pg_replicate::SourceIdentity::identify(&uri).await

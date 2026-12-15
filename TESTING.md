@@ -73,7 +73,46 @@ Two rules for these suites:
 - **Use `cargo test`, not nextest.** The suites are serialized with `#[serial]`, which only works inside one
   test process. `scripts/test.sh` already does this.
 
-### Physical WAL integration
+## Embedded pg_mooncake
+
+The RPC test runs the service against disposable PostgreSQL instances with `wal_level=replica`. It checks the two-argument creation defaults, automatic slot reservation, absence of publications, savepoints, fenced reads, snapshot and drop. It requires Docker and the Moonlink toolchain.
+
+```sh
+scripts/test-physical.sh --service 17 18
+```
+
+For the full SQL regression, build the extension with this checkout as its Moonlink dependency. The example uses a temporary copy of the upstream extension, Linux, PostgreSQL 18 server development headers, libclang, OpenSSL development headers and Rust 1.90.0. The resulting shared library must match the Docker runtime architecture. No SQL or RPC adapter is used.
+
+```sh
+root=$PWD
+work=$(mktemp -d)
+git clone --no-recurse-submodules https://github.com/Mooncake-Labs/pg_mooncake.git "$work/pg_mooncake"
+git -C "$work/pg_mooncake" checkout --detach cc86f5fe845c8e65e2bb2a15bc80f819c3899db7
+mkdir -p "$work/pg_mooncake/moonlink"
+git archive HEAD | tar -xf - -C "$work/pg_mooncake/moonlink"
+cp Cargo.lock "$work/pg_mooncake/"
+(
+    cd "$work/pg_mooncake"
+    export PGRX_PG_CONFIG_PATH=/usr/lib/postgresql/18/bin/pg_config
+    export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_DEBUG=0
+    cargo +1.90.0 build --release --lib
+)
+"$root/scripts/test-pg-mooncake-physical.sh" "$work/pg_mooncake/target/release/libpg_mooncake.so"
+```
+
+The script installs the library into a new container based on `mooncakelabs/pg_mooncake:18-v0.3`. It uses the extension's own background worker and SQL API. It tests walsender loss, crash recovery, TOAST, independent mirror slots, failed creation cleanup and dropping and re-creating the same mirror. Network access is needed for the normal DuckDB extension install. The test publishes no ports, uses no existing database, and removes the test container and its anonymous volume on exit.
+
+To build an image that defaults to `wal_level=replica` for a new PostgreSQL data directory, use the shared library from the same build.
+
+```sh
+mkdir "$work/image"
+cp "$work/pg_mooncake/target/release/libpg_mooncake.so" "$work/image/pg_mooncake.so"
+docker build -f scripts/pg-mooncake-physical.Dockerfile -t moonlink-pg-mooncake:physical "$work/image"
+```
+
+An existing PostgreSQL data directory retains its own configuration. The image does not migrate existing logical mirrors.
+
+## Physical WAL integration
 
 Run the disposable Docker matrix from the repository root. It starts PostgreSQL 14 through 19 with `wal_level=replica`, creates `pageinspect`, enables prepared transactions and removes each test container on exit.
 

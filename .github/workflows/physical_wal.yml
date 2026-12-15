@@ -5,6 +5,10 @@ on:
   pull_request:
     paths:
       - 'src/moonlink_connectors/**'
+      - 'src/moonlink_backend/**'
+      - 'src/moonlink_metadata_store/**'
+      - 'src/moonlink_service/**'
+      - 'src/moonlink/src/storage/mooncake_table/table_*rs'
       - 'src/moonlink/src/storage/mooncake_table/data_batches.rs'
       - 'src/moonlink/src/storage/mooncake_table.rs'
       - 'src/moonlink/src/storage/mooncake_table/task_notifier.rs'
@@ -44,6 +48,8 @@ jobs:
           --features physical-integration -- --skip physical_test::
       - name: PostgreSQL 14 through 19 with wal_level=replica
         run: scripts/test-physical.sh
+      - name: Create and drop a mirror through the service with wal_level=replica
+        run: scripts/test-physical.sh --service 18
       - name: Crash recovery, reconnect and Iceberg parity under load
         env:
           PHYSICAL_STRESS_DEBUG: "1"

@@ -52,7 +52,7 @@ pub(crate) mod pg {
 
     pub(crate) fn database_uri() -> String {
         std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must point at a Postgres with wal_level=logical")
+            .expect("DATABASE_URL must point at a disposable Postgres server")
     }
 
     pub(crate) async fn connect() -> Client {

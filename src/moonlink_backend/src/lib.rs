@@ -12,6 +12,7 @@ use futures::{stream, StreamExt, TryStreamExt};
 use moonlink::MooncakeTableId;
 pub use moonlink::ReadState;
 use moonlink::{ReadStateFilepathRemap, TableEventManager};
+use moonlink_connectors::pg_replicate::physical::managed;
 use moonlink_connectors::ReplicationManager;
 use moonlink_metadata_store::base_metadata_store::MetadataStoreTrait;
 #[cfg(feature = "test-utils")]
@@ -19,6 +20,7 @@ pub use recovery_utils::set_recovery_delay_between_tables_for_test;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use table_config::ReplicationMode;
 use tokio::sync::{watch, RwLock};
 
 use crate::recovery_utils::BackendAttributes;
@@ -233,7 +235,7 @@ impl MoonlinkBackend {
             };
         let rx = {
             let mut manager = self.replication_manager.write().await;
-            let writer = manager.get_table_event_manager(&mooncake_table_id)?;
+            let mut writer = manager.get_table_event_manager(&mooncake_table_id)?;
             writer.initiate_snapshot(target_lsn).await
         };
         // Not bounded: persisting a large backlog to Iceberg legitimately takes long. The wait
@@ -289,15 +291,53 @@ impl MoonlinkBackend {
             table: table.clone(),
         };
 
-        // Add mooncake table to replication, and create corresponding mooncake table.
+        let (mut cur_moonlink_table_config, mode) = config_utils::parse_replication_table_config(
+            &table_config,
+            &mooncake_table_id,
+            &self.base_path,
+            &self.temp_files_dir,
+        )?;
+        let physical = match mode {
+            ReplicationMode::Auto => managed::default_to_physical(&src_uri).await?,
+            ReplicationMode::Physical => true,
+            ReplicationMode::Logical => false,
+        };
+        if physical {
+            // Record ownership before reserving WAL. A crash during bootstrap
+            // must leave a discoverable slot that the user can drop.
+            let mut manager = self.replication_manager.write().await;
+            manager.check_new_table(&mooncake_table_id)?;
+            cur_moonlink_table_config.physical_slot = Some(managed::new_slot_name());
+            self.metadata_store_accessor
+                .store_table_metadata(
+                    &database,
+                    &table,
+                    &src_table_name,
+                    &src_uri,
+                    cur_moonlink_table_config.clone(),
+                )
+                .await?;
+            if let Err(error) = manager
+                .add_table(
+                    &src_uri,
+                    mooncake_table_id,
+                    &src_table_name,
+                    &mut cur_moonlink_table_config,
+                    self.read_state_filepath_remap.clone(),
+                    false,
+                )
+                .await
+            {
+                self.metadata_store_accessor
+                    .delete_table_metadata(&database, &table)
+                    .await?;
+                return Err(error.into());
+            }
+            return Ok(());
+        }
+
         let (moonlink_table_config, initial_copy_lsn, mirror_status) = {
             let mut manager = self.lock_manager_for_new_mirror(&src_uri).await?;
-            let mut cur_moonlink_table_config = config_utils::parse_replication_table_config(
-                &table_config,
-                &mooncake_table_id,
-                &self.base_path,
-                &self.temp_files_dir,
-            )?;
             // Moonlink table config will get updated later at replication manager.
             let initial_copy_lsn = manager
                 .add_table(
@@ -416,7 +456,7 @@ impl MoonlinkBackend {
                 if !manager.is_same_mirror(mooncake_table_id, mirror_status) {
                     return Err(mirror_dropped_error(mooncake_table_id));
                 }
-                let writer = manager.get_table_event_manager(mooncake_table_id)?;
+                let mut writer = manager.get_table_event_manager(mooncake_table_id)?;
                 writer.initiate_snapshot(lsn).await
             };
             let Err(e) = TableEventManager::synchronize_force_snapshot_request(rx, lsn).await
@@ -560,7 +600,7 @@ impl MoonlinkBackend {
         let rx = {
             let mut manager = self.replication_manager.write().await;
             let mooncake_table_id = MooncakeTableId { database, table };
-            let writer = manager.get_table_event_manager(&mooncake_table_id)?;
+            let mut writer = manager.get_table_event_manager(&mooncake_table_id)?;
 
             match mode {
                 "data" => writer.initiate_data_compaction().await,

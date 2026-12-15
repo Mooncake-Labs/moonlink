@@ -36,6 +36,19 @@ impl TableEventManager {
         }
     }
 
+    /// Share snapshot and maintenance requests with a second caller. Only the
+    /// original manager owns the one-shot table drop acknowledgement.
+    pub fn request_handle(&self) -> Self {
+        Self {
+            table_event_tx: self.table_event_tx.clone(),
+            drop_table_completion_rx: None,
+            flush_lsn_rx: self.flush_lsn_rx.clone(),
+            force_snapshot_completion_rx: self.force_snapshot_completion_rx.clone(),
+            table_maintenance_completion_tx: self.table_maintenance_completion_tx.clone(),
+            table_status_rx: self.table_status_rx.clone(),
+        }
+    }
+
     /// Test-only: make the table's handler task die, like an unexpected crash.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn kill_table_handler_for_testing(&self) {
@@ -177,6 +190,11 @@ impl TableEventManager {
     /// Drop a mooncake table.
     /// Each table event manager correspond to one mooncake table, so this function should be called at most once.
     pub async fn drop_table(&mut self) -> Result<()> {
+        let Some(rx) = self.drop_table_completion_rx.take() else {
+            return Err(crate::Error::table_handler_stopped(
+                "request handle does not own the table drop",
+            ));
+        };
         if self
             .table_event_tx
             .send(TableEvent::DropTable)
@@ -185,11 +203,6 @@ impl TableEventManager {
         {
             return Err(self_stopped_error());
         }
-        let Some(rx) = self.drop_table_completion_rx.take() else {
-            return Err(crate::Error::table_handler_stopped(
-                "table is already being dropped",
-            ));
-        };
         match rx.await {
             Ok(res) => res,
             Err(_) => Err(self_stopped_error()),

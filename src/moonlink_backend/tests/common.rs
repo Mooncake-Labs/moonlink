@@ -73,6 +73,7 @@ impl TestGuard {
             .unwrap()
             .to_string();
         let table_config = TableConfig {
+            replication: Default::default(),
             mooncake_config: MooncakeConfig {
                 mem_slice_bytes: None,
                 skip_index_merge: true,
@@ -469,6 +470,7 @@ fn apply_position_deletes_to_files(
 pub fn get_serialized_table_config(tmp_dir: &TempDir) -> String {
     let root_directory = tmp_dir.path().to_str().unwrap().to_string();
     let table_config = TableConfig {
+        replication: Default::default(),
         mooncake_config: MooncakeConfig {
             mem_slice_bytes: None,
             skip_index_merge: true,

@@ -69,6 +69,8 @@ impl MooncakeTableConfigForPersistence {
 /// Notice it's a subset of [`MoonlinkTableConfig`] since we want to keep things persisted minimum.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MoonlinkTableConfigForPersistence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    physical_slot: Option<String>,
     /// Mooncake table configuration.
     mooncake_table_config: MooncakeTableConfigForPersistence,
     /// Iceberg table configuration.
@@ -131,6 +133,7 @@ pub(crate) fn parse_moonlink_table_config(
     let iceberg_table_config = moonlink_table_config.iceberg_table_config;
     let mooncake_config = moonlink_table_config.mooncake_table_config;
     let persisted = MoonlinkTableConfigForPersistence {
+        physical_slot: moonlink_table_config.physical_slot,
         iceberg_table_config,
         mooncake_table_config: MooncakeTableConfigForPersistence {
             mem_slice_size: mooncake_config.mem_slice_size,
@@ -160,6 +163,7 @@ pub(crate) fn deserialize_moonlink_table_config(
     let mooncake_table_config = parsed.get_mooncake_table_config();
 
     let moonlink_table_config = MoonlinkTableConfig {
+        physical_slot: parsed.physical_slot,
         iceberg_table_config: parsed.iceberg_table_config,
         mooncake_table_config,
     };
@@ -176,6 +180,7 @@ mod tests {
     #[test]
     fn test_moonlink_table_config_serde() {
         let old_moonlink_table_config = MoonlinkTableConfig {
+            physical_slot: None,
             iceberg_table_config: IcebergTableConfig::default(),
             mooncake_table_config: MooncakeTableConfig::default(),
         };
@@ -193,10 +198,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn physical_slot_survives_restart_and_legacy_configs_stay_logical() {
+        let config = MoonlinkTableConfig {
+            physical_slot: Some("moonlink_physical_example".into()),
+            ..Default::default()
+        };
+        let mut json = parse_moonlink_table_config(config.clone()).unwrap();
+        assert_eq!(
+            deserialize_moonlink_table_config(json.clone()).unwrap(),
+            config
+        );
+        json.as_object_mut().unwrap().remove("physical_slot");
+        assert!(deserialize_moonlink_table_config(json)
+            .unwrap()
+            .physical_slot
+            .is_none());
+    }
+
     // Configs persisted by moonlink versions with a WAL carry a `wal_config` entry; it must be ignored.
     #[test]
     fn test_deserialize_config_persisted_with_legacy_wal_config() {
         let moonlink_table_config = MoonlinkTableConfig {
+            physical_slot: None,
             iceberg_table_config: IcebergTableConfig::default(),
             mooncake_table_config: MooncakeTableConfig::default(),
         };
@@ -229,6 +253,7 @@ mod tests {
             ..Default::default()
         };
         let moonlink_table_config = MoonlinkTableConfig {
+            physical_slot: None,
             iceberg_table_config: IcebergTableConfig::default(),
             mooncake_table_config,
         };

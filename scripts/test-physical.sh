@@ -2,7 +2,12 @@
 # Run against disposable primaries only. No existing DATABASE_URL is used.
 set -euo pipefail
 tests=(cargo test --locked -p moonlink_connectors --features physical-integration)
-if [[ "${1:-}" == "--stress" || "${1:-}" == "--freshness" || "${1:-}" == "--history" ]]; then
+if [[ "${1:-}" == "--service" ]]; then
+    shift
+    tests=(cargo test --locked -p moonlink_service --lib --features postgres-integration)
+    args=(test::postgres::physical_service_without_logical_decoding -- --ignored --exact --nocapture)
+    if (( $# == 0 )); then set -- 18; fi
+elif [[ "${1:-}" == "--stress" || "${1:-}" == "--freshness" || "${1:-}" == "--history" ]]; then
     case "$1" in
         --stress) test_name=crash_replay_and_verify_iceberg ;;
         --freshness) test_name=commit_to_buffered_read ;;

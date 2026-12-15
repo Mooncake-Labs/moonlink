@@ -131,6 +131,7 @@ impl PhysicalMirror {
                     true,
                 )),
                 moonlink_table_config: MoonlinkTableConfig {
+                    physical_slot: None,
                     mooncake_table_config: MooncakeTableConfig::new(format!("{base}/temp")),
                     iceberg_table_config: config,
                 },
