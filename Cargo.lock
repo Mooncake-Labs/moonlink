@@ -2413,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_backend"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_connectors"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -2550,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_error"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_metadata_store"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "async-trait",
  "moonlink",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_proto"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bytes",
  "prost",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_rpc"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_service"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "moonlink_table_metadata"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "bincode",
  "more-asserts",
