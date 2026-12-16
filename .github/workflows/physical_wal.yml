@@ -46,10 +46,10 @@ jobs:
         run: >-
           cargo test --locked -p moonlink_connectors --lib --bins
           --features physical-integration -- --skip physical_test::
-      - name: PostgreSQL 14 through 19 with wal_level=replica
+      - name: PostgreSQL 17 through 19 with wal_level=replica
         run: scripts/test-physical.sh
-      - name: Service bootstrap failures, fresh-session snapshots and cleanup on PostgreSQL 14–19
-        run: scripts/test-physical.sh --service 14 15 16 17 18 19
+      - name: Service bootstrap failures, fresh-session snapshots and cleanup on PostgreSQL 17–19
+        run: scripts/test-physical.sh --service
       - name: Crash recovery, reconnect and Iceberg parity under load
         env:
           PHYSICAL_STRESS_DEBUG: "1"

@@ -314,9 +314,10 @@ impl MoonlinkBackend {
         if physical {
             // Record ownership before reserving WAL. A crash during bootstrap
             // must leave a discoverable slot that the user can drop.
+            let cluster = managed::cluster_key(&src_uri).await?;
             let mut manager = self.replication_manager.write().await;
             manager.check_new_table(&mooncake_table_id)?;
-            cur_moonlink_table_config.physical_slot = Some(managed::new_slot_name());
+            cur_moonlink_table_config.physical_slot = Some(manager.physical_binding(cluster));
             self.metadata_store_accessor
                 .store_table_metadata(
                     &database,
@@ -701,7 +702,7 @@ impl MoonlinkBackend {
     /// which allows for recovery from the PostgreSQL replication slot.
     pub async fn shutdown_connection(&self, uri: &str, postgres_drop_all: bool) {
         let mut manager = self.replication_manager.write().await;
-        manager.shutdown_connection(uri, postgres_drop_all);
+        manager.shutdown_connection(uri, postgres_drop_all).await;
     }
 }
 

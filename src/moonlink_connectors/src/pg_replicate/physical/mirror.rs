@@ -8,6 +8,7 @@ use self::{
 };
 use super::{
     heap::{self, RawChange, Tid},
+    shared::{Input, Registration},
     HeapSchema,
     PhysicalError::Invalid,
     PhysicalStream, Relation, Result, WalPosition,
@@ -36,7 +37,7 @@ pub enum TemporalMode {
 }
 
 pub struct PhysicalMirror {
-    stream: PhysicalStream,
+    stream: Input,
     worker: Option<Worker>,
     applied: u64,
     restart: WalPosition,
@@ -176,7 +177,7 @@ impl PhysicalMirror {
         components: TableComponents,
         temporal: TemporalMode,
     ) -> Result<Self> {
-        Self::open_inner(uri, slot, name, directory, components, temporal, false).await
+        Self::open_inner(uri, slot, name, directory, components, temporal, None).await
     }
 
     pub(super) async fn open_inner(
@@ -186,13 +187,14 @@ impl PhysicalMirror {
         directory: &Path,
         mut components: TableComponents,
         temporal: TemporalMode,
-        require_checkpoint: bool,
+        managed: Option<(&Registration, bool)>,
     ) -> Result<Self> {
         let (client, connection) = ReplicationClient::connect(uri, false).await?;
         tokio::spawn(async move {
             let _ = connection.await;
         });
         let client = &client.postgres_client;
+        let require_checkpoint = managed.is_some_and(|(_, recovery)| recovery);
         let directory_path = directory;
         let directory = directory.to_owned();
         let (mut store, previous) = tokio::task::spawn_blocking(move || {
@@ -233,8 +235,8 @@ impl PhysicalMirror {
                     (pg_control_checkpoint()).timeline_id, pg_current_wal_insert_lsn(),
                     pg_current_snapshot()::text, current_setting('server_version_num')::int / 10000
              FROM pg_catalog.pg_replication_slots
-             WHERE slot_name=$1 AND slot_type='physical' AND NOT temporary AND restart_lsn IS NOT NULL AND NOT active",
-            &[&slot]).await?.ok_or(Invalid("expected an inactive reserved persistent physical slot"))?;
+             WHERE slot_name=$1 AND slot_type='physical' AND NOT temporary AND restart_lsn IS NOT NULL AND (NOT active OR $2)",
+            &[&slot, &managed.is_some()]).await?.ok_or(Invalid("expected a reserved persistent physical slot"))?;
         if let Some(guard) = fence {
             guard.postgres_client.batch_execute("COMMIT").await?;
         }
@@ -347,10 +349,15 @@ impl PhysicalMirror {
         })
         .await
         .map_err(|_| Invalid("timed out waiting for bootstrap WAL"))??;
-        let stream = PhysicalStream::resume(uri, slot, position).await?;
-        if stream.major != major {
-            return Err(Invalid("inconsistent source WAL version"));
-        }
+        let stream = if let Some((registration, _)) = managed {
+            registration.subscribe(uri, major, position).await?
+        } else {
+            let stream = PhysicalStream::resume(uri, slot, position).await?;
+            if stream.major != major {
+                return Err(Invalid("inconsistent source WAL version"));
+            }
+            Input::Dedicated(Box::new(stream))
+        };
         let settings = &mut components.moonlink_table_config.mooncake_table_config;
         settings.append_only = false;
         settings.row_identity = IdentityProp::FullRow;
@@ -446,7 +453,7 @@ impl PhysicalMirror {
         // Report the already durable resume boundary even on an idle primary.
         // A previous process may have died just before sending this feedback.
         if self.stream.position() == self.restart {
-            self.stream.acknowledge().await?;
+            self.stream.acknowledge_through(self.restart.lsn).await?;
         }
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(stop);
@@ -522,7 +529,7 @@ impl PhysicalMirror {
                     batch = self.stream.next_batch() => {
                         let records = batch?;
                         ahead = self.work(move |worker| {
-                            ahead.push(worker, records)?;
+                            ahead.push(worker, Arc::unwrap_or_clone(records))?;
                             Ok(ahead)
                         }).await?;
                     }

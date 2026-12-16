@@ -229,3 +229,92 @@ async fn service_without_logical_decoding() {
         .is_empty());
     pg::drop_source_table(&pg, table).await;
 }
+
+/// PostgreSQL WAL identifies a relation by database, tablespace and file.
+/// A second database on the same server must use the same sender, even
+/// when the source URI and the contents of identically named tables differ.
+#[tokio::test]
+#[serial]
+#[ignore = "scripts/test-physical.sh --service"]
+async fn one_slot_across_databases_survives_first_member_removal() {
+    let first = pg::connect().await;
+    first
+        .batch_execute("CREATE DATABASE ml_bootstrap")
+        .await
+        .unwrap();
+    let uri = std::env::var("MOONLINK_BOOTSTRAP_TEST_URI").unwrap();
+    let (second, connection) = tokio_postgres::connect(&uri, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    second
+        .batch_execute("CREATE EXTENSION pageinspect")
+        .await
+        .unwrap();
+    pg::create_source_table(&first, "shared_src", 1).await;
+    pg::create_source_table(&second, "shared_src", 5).await;
+    let service = TestService::start().await;
+    let mut stream = service.connect().await;
+    create_mirror_table(&mut stream, "shared_src", "{}")
+        .await
+        .unwrap();
+    let slot = || async {
+        let row = first
+            .query_one(
+                "SELECT slot_name, active_pid FROM pg_replication_slots",
+                &[],
+            )
+            .await
+            .unwrap();
+        (row.get::<_, String>(0), row.get::<_, i32>(1))
+    };
+    let original = slot().await;
+    moonlink_rpc::create_table(
+        &mut stream,
+        DATABASE.into(),
+        "second".into(),
+        "public.shared_src".into(),
+        uri,
+        "{}".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(slot().await, original);
+    first
+        .batch_execute("INSERT INTO shared_src VALUES(2,'a')")
+        .await
+        .unwrap();
+    second
+        .batch_execute("INSERT INTO shared_src VALUES(6,'b'), (7,'c')")
+        .await
+        .unwrap();
+    let lsn = pg::current_wal_lsn(&second).await;
+    assert_eq!(scan_row_count(&mut stream, "shared_src", lsn).await, 2);
+    assert_eq!(scan_row_count(&mut stream, "second", lsn).await, 7);
+    moonlink_rpc::drop_table(&mut stream, DATABASE.into(), "shared_src".into())
+        .await
+        .unwrap();
+    assert_eq!(slot().await, original);
+    second
+        .batch_execute("INSERT INTO shared_src VALUES(8,'survivor')")
+        .await
+        .unwrap();
+    assert_eq!(
+        scan_row_count(&mut stream, "second", pg::current_wal_lsn(&second).await).await,
+        8
+    );
+    moonlink_rpc::drop_table(&mut stream, DATABASE.into(), "second".into())
+        .await
+        .unwrap();
+    assert!(first
+        .query_opt("SELECT 1 FROM pg_replication_slots LIMIT 1", &[])
+        .await
+        .unwrap()
+        .is_none());
+    pg::drop_source_table(&first, "shared_src").await;
+    drop(second);
+    first
+        .batch_execute("DROP DATABASE ml_bootstrap WITH (FORCE)")
+        .await
+        .unwrap();
+}

@@ -7,6 +7,7 @@ pub mod managed;
 mod mirror;
 mod record;
 mod reorder;
+pub(crate) mod shared;
 pub use mirror::{PhysicalMirror, TemporalMode};
 pub use reorder::{CommittedTransaction, ReorderBuffer};
 

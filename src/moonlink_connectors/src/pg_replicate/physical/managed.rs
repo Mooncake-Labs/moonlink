@@ -1,8 +1,9 @@
-//! A service mirror owns a persistent slot and a private checkpoint. The slot
-//! name doubles as an opaque directory name, independent of SQL identifiers.
+//! A mirror has a private checkpoint and shares the source cluster's slot.
+use super::shared::Registration;
 use super::{PhysicalError, PhysicalMirror, ReplicationClientError};
 use crate::pg_replicate::{connect_control_client, table::TableName, table_init::TableComponents};
 use crate::{errored_tables, Error, Result};
+use moonlink::PhysicalSlot;
 use moonlink::{IcebergTableConfig, ReadStateManager, TableEventManager, TableStatusReader};
 use std::{
     path::{Path, PathBuf},
@@ -24,6 +25,16 @@ pub(crate) async fn bootstrapping(base: &str, slot: &str) -> Result<bool> {
 
 pub fn new_slot_name() -> String {
     format!("{PREFIX}{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Physical WAL covers every database. Use the same cluster discriminator
+/// as the logical connector, excluding the database and connection spelling.
+pub async fn cluster_key(uri: &str) -> Result<String> {
+    let client = connect_control_client(uri).await?;
+    Ok(client.query_one(
+        "SELECT (pg_catalog.pg_control_system()).system_identifier::text || '/' || pg_catalog.current_setting('port')",
+        &[],
+    ).await?.get(0))
 }
 
 /// Use an ordinary SQL connection. In particular this must work before any
@@ -67,6 +78,7 @@ fn connector_error(error: PhysicalError) -> Error {
 }
 
 struct Source {
+    registration: Registration,
     uri: String,
     slot: String,
     name: TableName,
@@ -88,14 +100,18 @@ impl Source {
             &self.directory,
             self.components.clone(),
             super::TemporalMode::Native,
-            recovery,
+            Some((&self.registration, recovery)),
         )
         .await
         .map_err(connector_error)
     }
 
-    async fn bootstrap(&self) -> Result<PhysicalMirror> {
-        let control = connect_control_client(&self.uri).await?;
+    async fn bootstrap(&self, create_slot: bool) -> Result<PhysicalMirror> {
+        let control = if create_slot {
+            Some(connect_control_client(&self.uri).await?)
+        } else {
+            None
+        };
         // Never reuse private state from another creation attempt.
         tokio::fs::create_dir_all(self.directory.parent().unwrap()).await?;
         tokio::fs::create_dir(&self.directory).await?;
@@ -107,24 +123,24 @@ impl Source {
 
         // Keep the creating session until the seed has completed. A source
         // that denies new connections must still be able to release its WAL.
-        let result = control
-            .query_one(
+        let reservation = match &control {
+            Some(client) => client.query_one(
                 "SELECT slot_name FROM pg_catalog.pg_create_physical_replication_slot($1, true)",
                 &[&self.slot],
-            )
-            .await;
-        // A definite refusal (including a duplicate name) grants no
-        // ownership. A lost response leaves the outcome uncertain.
-        let result = match result {
-            Err(e) if e.as_db_error().is_some() => {
+            ).await.map(|_| ()),
+            None => Ok(()),
+        };
+        // A definite refusal grants no ownership. A lost response leaves
+        // the outcome uncertain, so retain the marker until rollback.
+        if let Err(e) = &reservation {
+            if e.as_db_error().is_some_and(|db| db.severity() == "ERROR") {
                 tokio::fs::remove_file(&pending).await?;
                 tokio::fs::remove_dir(&self.directory).await?;
-                return Err(e.into());
+                return Err(reservation.unwrap_err().into());
             }
-            other => other,
-        };
+        }
         let open = async {
-            result?;
+            reservation?;
             let mirror = self.open(false).await?;
             tokio::fs::remove_file(&pending).await?;
             Ok::<_, Error>(mirror)
@@ -133,7 +149,7 @@ impl Source {
         let Err(failure) = open else {
             return open;
         };
-        if let Err(e) = self.rollback(&control).await {
+        if let Err(e) = self.rollback(control.as_ref()).await {
             return Err(Error::table_errored(&format!(
                 "{failure}; cleanup of physical slot {} is pending: {e}",
                 self.slot
@@ -142,12 +158,14 @@ impl Source {
         Err(failure)
     }
 
-    async fn rollback(&self, control: &Client) -> Result<()> {
-        if let Err(e) = release_slot(control, &self.slot).await {
-            if !control.is_closed() {
-                return Err(e);
+    async fn rollback(&self, control: Option<&Client>) -> Result<()> {
+        if let Some(client) = control {
+            if let Err(e) = release_slot(client, &self.slot).await {
+                if !client.is_closed() {
+                    return Err(e);
+                }
+                drop_slot(&self.uri, &self.slot).await?;
             }
-            drop_slot(&self.uri, &self.slot).await?;
         }
         remove_files(&self.directory, None).await
     }
@@ -200,7 +218,7 @@ impl Handles {
 
 pub(crate) struct ManagedPhysical {
     pub uri: String,
-    slot: String,
+    pub binding: PhysicalSlot,
     iceberg: IcebergTableConfig,
     pub handles: watch::Receiver<Handles>,
     task: Option<JoinHandle<()>>,
@@ -219,20 +237,28 @@ impl ManagedPhysical {
     pub async fn start(
         base: &str,
         uri: &str,
-        slot: &str,
+        registration: Registration,
         table: &str,
         components: TableComponents,
         recovery: bool,
+        create_slot: bool,
     ) -> Result<Self> {
         let (schema, name) = TableName::parse_schema_name(table)?;
-        let directory = directory(base, slot)?;
+        let binding = components
+            .moonlink_table_config
+            .physical_slot
+            .clone()
+            .unwrap();
+        directory(base, binding.name())?;
+        let directory = directory(base, binding.member())?;
         let iceberg = components
             .moonlink_table_config
             .iceberg_table_config
             .clone();
         let source = Source {
+            registration,
             uri: uri.into(),
-            slot: slot.into(),
+            slot: binding.name().into(),
             name: TableName { schema, name },
             directory,
             components,
@@ -240,42 +266,29 @@ impl ManagedPhysical {
         let mirror = if recovery {
             source.open(true).await?
         } else {
-            source.bootstrap().await?
+            source.bootstrap(create_slot).await?
         };
         let (tx, handles) = watch::channel(Handles::new(&mirror));
         let task = tokio::spawn(source.serve(mirror, tx));
         Ok(Self {
             uri: uri.into(),
-            slot: slot.into(),
+            binding,
             iceberg,
             handles,
             task: Some(task),
         })
     }
 
-    /// Server shutdown normally preserves everything for recovery. An explicit
-    /// source teardown only releases WAL, leaving the Iceberg data in place.
-    pub fn shutdown(&self, drop_all: bool) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
-        if drop_all {
-            let uri = self.uri.clone();
-            let slot = self.slot.clone();
-            tokio::spawn(async move {
-                if let Err(error) = drop_slot(&uri, &slot).await {
-                    warn!(%slot, %error, "failed to drop physical slot during shutdown");
-                }
-            });
-        }
-    }
-
-    pub async fn remove(&mut self, base: &str) -> Result<()> {
+    pub async fn stop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
             let _ = task.await;
         }
-        cleanup(base, &self.uri, &self.slot, Some(&self.iceberg)).await
+    }
+
+    pub async fn remove(&mut self, base: &str, last: bool) -> Result<()> {
+        self.stop().await;
+        cleanup(base, &self.uri, &self.binding, last, Some(&self.iceberg)).await
     }
 }
 
@@ -284,19 +297,21 @@ impl ManagedPhysical {
 pub struct CleanupCandidate {
     pub(crate) base: String,
     pub(crate) uri: String,
-    pub(crate) slot: String,
+    pub(crate) binding: PhysicalSlot,
 }
 
 impl CleanupCandidate {
     pub fn slot(&self) -> &str {
-        &self.slot
+        self.binding.name()
     }
 
-    pub async fn release_if_interrupted(&self) -> Result<bool> {
-        if !bootstrapping(&self.base, &self.slot).await? {
-            return Ok(false);
-        }
-        tokio::time::timeout(Duration::from_secs(10), drop_slot(&self.uri, &self.slot))
+    pub async fn interrupted(&self) -> Result<bool> {
+        bootstrapping(&self.base, self.binding.member()).await
+    }
+
+    pub(crate) async fn release_slot(&self) -> Result<()> {
+        directory(&self.base, self.slot())?;
+        tokio::time::timeout(Duration::from_secs(10), drop_slot(&self.uri, self.slot()))
             .await
             .map_err(|_| {
                 std::io::Error::new(
@@ -304,15 +319,15 @@ impl CleanupCandidate {
                     "physical slot cleanup timed out",
                 )
             })??;
-        Ok(true)
+        Ok(())
     }
 
     pub(crate) async fn remove_private_state(&self) -> Result<()> {
-        remove_files(&directory(&self.base, &self.slot)?, None).await
+        remove_files(&directory(&self.base, self.binding.member())?, None).await
     }
 }
 
-async fn drop_slot(uri: &str, slot: &str) -> Result<()> {
+pub(crate) async fn drop_slot(uri: &str, slot: &str) -> Result<()> {
     let client = connect_control_client(uri).await?;
     release_slot(&client, slot).await
 }
@@ -353,12 +368,16 @@ async fn release_slot(client: &Client, slot: &str) -> Result<()> {
 pub(crate) async fn cleanup(
     base: &str,
     uri: &str,
-    slot: &str,
+    binding: &PhysicalSlot,
+    last: bool,
     iceberg: Option<&IcebergTableConfig>,
 ) -> Result<()> {
-    let dir = directory(base, slot)?;
-    drop_slot(uri, slot).await?;
-    let iceberg = if bootstrapping(base, slot).await? {
+    let dir = directory(base, binding.member())?;
+    if last {
+        directory(base, binding.name())?;
+        drop_slot(uri, binding.name()).await?;
+    }
+    let iceberg = if bootstrapping(base, binding.member()).await? {
         None
     } else {
         iceberg

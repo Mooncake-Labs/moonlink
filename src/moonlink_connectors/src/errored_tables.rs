@@ -87,7 +87,7 @@ pub async fn drop_iceberg_table_files(config: &IcebergTableConfig) -> Result<()>
 
 /// A recovered mirror that is not served.
 pub struct ErroredTable {
-    pub physical_slot: Option<String>,
+    pub physical_slot: Option<moonlink::PhysicalSlot>,
     /// User-facing message returned for every request.
     pub message: String,
     pub iceberg_table_config: IcebergTableConfig,

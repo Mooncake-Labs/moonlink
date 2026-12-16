@@ -8,7 +8,7 @@ export POSTGRES_PASSWORD
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 settings=(-c max_prepared_transactions=10)
 case "${2:-}" in
-    "") settings+=(-c wal_level=replica) ;;
+    "") settings+=(-c wal_level=replica -c max_wal_senders=1 -c max_replication_slots=1) ;;
     --migration) ;; # ALTER SYSTEM must be able to change wal_level.
     *) echo "Usage: $0 libpg_mooncake.so [--migration]" >&2; exit 2 ;;
 esac
@@ -121,6 +121,8 @@ SELECT id FROM replacement ORDER BY id' $'1\n2\n3'
     exit 0
 fi
 expect_sql 'SHOW wal_level' replica
+expect_sql 'SHOW max_wal_senders' 1
+expect_sql 'SHOW max_replication_slots' 1
 pgmc_sql <<'SQL'
 CREATE EXTENSION pg_mooncake CASCADE;
 CREATE EXTENSION pageinspect;
@@ -164,17 +166,19 @@ expect_sql "INSERT INTO events VALUES (6,'fence');
 SELECT id FROM events_mirror ORDER BY id" $'1\n4\n5\n6'
 echo 'PASS walsender loss and reconnect'
 
-# Another mirror can be dropped without disturbing the original one.
+# A new member must join without replacing the walsender or slot.
+sender=$(pgmc_sql -c 'SELECT active_pid FROM pg_replication_slots')
 pgmc_sql <<'SQL'
 CREATE TABLE other_source(id int);
 CALL mooncake.create_table('other_mirror','other_source',NULL,'{"replication":"physical"}');
 SQL
-expect_sql "SELECT count(*) FROM pg_replication_slots WHERE slot_type='physical' AND active" 2
+expect_sql "SELECT count(*) FROM pg_replication_slots WHERE slot_type='physical' AND active" 1
+expect_sql 'SELECT active_pid FROM pg_replication_slots' "$sender"
 expect_sql 'INSERT INTO other_source VALUES(42);
 SELECT id FROM other_mirror' 42
 pgmc_sql -c 'BEGIN; DROP TABLE other_mirror; ROLLBACK'
 expect_sql 'SELECT id FROM other_mirror' 42
-expect_sql "SELECT count(*) FROM pg_replication_slots WHERE active" 2
+expect_sql "SELECT count(*) FROM pg_replication_slots WHERE active" 1
 pgmc_sql -c 'DROP TABLE other_mirror'
 expect_sql 'SELECT slot_name FROM pg_replication_slots' "$slot"
 pgmc_sql -c 'CREATE UNLOGGED TABLE invalid_source(id int)'
@@ -185,24 +189,34 @@ fi
 [[ "$failure" == *"permanent heap"* ]]
 expect_sql 'SELECT slot_name FROM pg_replication_slots' "$slot"
 expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 1
-echo 'PASS independent slot ownership and failed bootstrap cleanup'
+expect_sql 'SELECT active_pid FROM pg_replication_slots' "$sender"
+echo 'PASS one slot, one walsender, join, rolled-back DROP, failed join and detach'
+pgmc_sql -c "CALL mooncake.create_table('other_mirror','other_source')"
 
 # Force a real server crash. The restart must reopen the same slot and replay
 # committed changes even if the process died before the next checkpoint.
-pgmc_sql -c "INSERT INTO events VALUES (7,'crash')"
+pgmc_sql -c "BEGIN; INSERT INTO events VALUES (7,'crash'); INSERT INTO other_source VALUES (43); COMMIT"
 docker kill "$id" >/dev/null
 docker start "$id" >/dev/null
 wait_for_database
 wait_for_slot
 expect_sql "INSERT INTO events VALUES (8,'restart');
 SELECT id FROM events_mirror ORDER BY id" $'1\n4\n5\n6\n7\n8'
+expect_sql 'INSERT INTO other_source VALUES(44);
+SELECT id FROM other_mirror ORDER BY id' $'42\n43\n44'
+expect_sql 'SELECT count(*) FROM pg_stat_replication' 1
 # A fresh session must also flush the commits already visible to readers.
 pgmc_sql -c "CALL mooncake.create_snapshot('events_mirror')"
-expect_sql 'SELECT commit_lsn=flush_lsn FROM mooncake.list_tables()' t
+pgmc_sql -c "CALL mooncake.create_snapshot('other_mirror')"
+expect_sql 'SELECT bool_and(commit_lsn=flush_lsn) FROM mooncake.list_tables()' t
 expect_sql 'SELECT slot_name FROM pg_replication_slots' "$slot"
 expect_sql 'SELECT count(*) FROM pg_publication' 0
 compare_rows events
 pgmc_sql -c 'DROP TABLE events_mirror'
+expect_sql 'SELECT slot_name FROM pg_replication_slots WHERE active' "$slot"
+expect_sql 'INSERT INTO other_source VALUES(45);
+SELECT id FROM other_mirror ORDER BY id' $'42\n43\n44\n45'
+pgmc_sql -c 'DROP TABLE other_mirror'
 expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
 expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 0
 docker exec -u postgres "$id" test ! -e "/var/lib/postgresql/18/mooncake/physical/$slot"
@@ -211,6 +225,33 @@ expect_sql 'SELECT count(*) FROM events_mirror' 6
 pgmc_sql -c 'DROP TABLE events_mirror'
 expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
 echo 'PASS server crash, slot reuse, DROP and recreation'
+
+# Force one worker to stop while its peer continues serving reads. The
+# walsender must not advertise the healthy worker's checkpoint on its own.
+pgmc_sql <<'SQL'
+CREATE TABLE lagging_source(id int);
+CALL mooncake.create_table('lagging','lagging_source');
+CALL mooncake.create_table('healthy','other_source');
+BEGIN;
+LOCK TABLE lagging_source IN ACCESS EXCLUSIVE MODE;
+COMMIT;
+SQL
+floor=$(pgmc_sql -c 'SELECT pg_current_wal_insert_lsn()')
+expect_sql 'INSERT INTO other_source VALUES(46);
+SELECT max(id) FROM healthy' 46
+pgmc_sql -c "CALL mooncake.create_snapshot('healthy')"
+# Let a periodic local checkpoint finish before inspecting actual feedback.
+sleep 6
+expect_sql "SELECT flush_lsn < '$floor'::pg_lsn FROM pg_stat_replication" t
+pgmc_sql -c 'DROP TABLE lagging'
+for attempt in {1..60}; do
+    if [[ "$(pgmc_sql -c "SELECT flush_lsn >= '$floor'::pg_lsn FROM pg_stat_replication")" = t ]]; then break; fi
+    sleep 0.25
+done
+expect_sql "SELECT flush_lsn >= '$floor'::pg_lsn FROM pg_stat_replication" t
+pgmc_sql -c 'DROP TABLE healthy'
+expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
+echo 'PASS stopped member pins feedback until explicitly removed, peer remains readable'
 
 # Check duplicate identity without a primary key, NULLs, toasted seed and
 # updates, rolled back changes, and two-phase visibility.

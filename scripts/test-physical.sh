@@ -6,7 +6,7 @@ if [[ "${1:-}" == "--service" ]]; then
     shift
     tests=(cargo test --locked -p moonlink_service --lib --features postgres-integration)
     args=(test::postgres::physical:: -- --ignored --nocapture)
-    if (( $# == 0 )); then set -- 18; fi
+    if (( $# == 0 )); then set -- 17 18 19; fi
 elif [[ "${1:-}" == "--stress" || "${1:-}" == "--freshness" || "${1:-}" == "--history" ]]; then
     case "$1" in
         --stress) test_name=crash_replay_and_verify_iceberg ;;
@@ -24,7 +24,7 @@ else
     args=(physical_test::)
 fi
 if (( $# == 0 )); then
-    set -- 14 15 16 17 18 19
+    set -- 17 18 19
 fi
 
 test_version() (

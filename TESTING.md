@@ -78,7 +78,7 @@ Two rules for these suites:
 The RPC test runs the service against disposable PostgreSQL instances with `wal_level=replica`. It checks the two-argument creation defaults, automatic slot reservation, absence of publications, savepoints, fenced reads, snapshot and drop. It requires Docker and the Moonlink toolchain.
 
 ```sh
-scripts/test-physical.sh --service 14 15 16 17 18 19
+scripts/test-physical.sh --service
 ```
 
 For the full SQL regression, build the extension with this checkout as its Moonlink dependency. The example uses a temporary copy of the upstream extension, Linux, PostgreSQL 18 server development headers, libclang, OpenSSL development headers and Rust 1.90.0. The resulting shared library must match the Docker runtime architecture. No SQL or RPC adapter is used.
@@ -104,7 +104,7 @@ cp Cargo.lock "$work/pg_mooncake/"
 
 The script installs the library into a new container based on `mooncakelabs/pg_mooncake:18-v0.3`. It uses the extension's own background worker and SQL API. Network access is needed for DuckDB's Iceberg extension. The test publishes no ports, uses no existing database, and removes the test container and its anonymous volume on exit.
 
-The default run uses only `wal_level=replica`. The separate `--migration` case starts a logical mirror, adds a physical mirror and retires the logical one. After a restart at `wal_level=replica`, the physical mirror must serve both old and new rows.
+The default run sets `wal_level=replica`, `max_replication_slots=1` and `max_wal_senders=1`. The separate `--migration` case starts a logical mirror, adds a physical mirror and retires the logical one. After a restart at `wal_level=replica`, the physical mirror must serve both old and new rows.
 
 The patch targets the pinned extension source above. For physical mirrors it keeps the destination DDL private until the create RPC succeeds. Without it a server crash during the initial copy can leave an empty SQL relation. Logical slot creation waits for earlier writing transactions, so that path still commits its DDL before registration.
 
@@ -114,6 +114,9 @@ PostgreSQL and Moonlink still commit separately. If the connection dies after re
 
 | Failure or workload | Required observation |
 | --- | --- |
+| Join a second mirror, fail another creation and drop the first member | New tables reuse the sender. Surviving members keep receiving writes. Only the last DROP releases the slot. |
+| Identically named source tables in two databases | The service uses one slot and sender PID, while each table has the expected distinct rows. |
+| Stop one member with an exclusive source lock | The other table remains readable. The real sender's flush position stays below the failure until the failed member is dropped. |
 | Block the seed lock after reservation and refuse new connections | The original session releases the slot. The failed SQL table stays invisible. |
 | Also terminate the original session | Once connections resume, the watcher removes only the recorded slot and private files. An unrelated physical slot survives and the same mirror name works again. |
 | Kill PostgreSQL during initial copy | On restart the unfinished SQL relation, slot, and private state disappear without a client issuing DROP. |
@@ -133,11 +136,11 @@ An existing PostgreSQL data directory retains its own configuration. The image d
 
 ## Physical WAL integration
 
-Run the disposable Docker matrix from the repository root. It starts PostgreSQL 14 through 19 with `wal_level=replica`, creates `pageinspect`, enables prepared transactions and removes each test container on exit.
+Run the disposable Docker matrix from the repository root. It starts PostgreSQL 17 through 19 with `wal_level=replica`, creates `pageinspect`, enables prepared transactions and removes each test container on exit.
 
 ```sh
 scripts/test-physical.sh
-scripts/test-physical.sh 14 17   # subset
+scripts/test-physical.sh 17 18   # subset
 ```
 
 To use an existing **throwaway** primary, set `DATABASE_URL` with superuser access. Enable `wal_level=replica` or `logical`, install `pageinspect` in that database, and allow physical replication from the test host. The tests create tables and slots, run CHECKPOINT and force a WAL switch. Set `max_prepared_transactions` above zero for the two-phase cases.

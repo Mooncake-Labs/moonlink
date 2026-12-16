@@ -1,11 +1,13 @@
 use crate::errored_tables::{self, ErroredTable};
 use crate::pg_replicate::physical::managed::{self, ManagedPhysical};
+use crate::pg_replicate::physical::shared::Group;
 use crate::pg_replicate::source_fingerprint;
 use crate::pg_replicate::table::SrcTableId;
 use crate::pg_replicate::table_init::TableComponents;
 use crate::pg_replicate::{PostgresConnection, SourceIdentity, RETRY_TASK_LIMIT};
 use crate::ReplicationConnection;
 use crate::{Error, Result};
+use moonlink::PhysicalSlot;
 use moonlink::{
     MooncakeTableId, MoonlinkTableConfig, ObjectStorageCache, ReadStateManager, TableEventManager,
 };
@@ -96,6 +98,7 @@ impl PendingShutdowns {
 /// table is added for a URI that is not currently being replicated.
 pub struct ReplicationManager {
     physical: HashMap<MooncakeTableId, ManagedPhysical>,
+    physical_groups: HashMap<String, Group>,
     /// Maps from source key to replication connection.
     connections: HashMap<String, ReplicationConnection>,
     /// Maps every connection string seen so far to its source key.
@@ -125,6 +128,7 @@ impl ReplicationManager {
     pub fn new(table_base_path: String, object_storage_cache: ObjectStorageCache) -> Self {
         Self {
             physical: HashMap::new(),
+            physical_groups: HashMap::new(),
             connections: HashMap::new(),
             uri_keys: HashMap::new(),
             table_info: HashMap::new(),
@@ -136,6 +140,45 @@ impl ReplicationManager {
             shutdowns: HashMap::new(),
             shutdown_uri_keys: HashMap::new(),
         }
+    }
+
+    /// Select a source slot before persisting the new member. The caller holds
+    /// the registration lock through metadata insertion and bootstrap.
+    pub fn physical_binding(&self, cluster: String) -> PhysicalSlot {
+        let existing = self
+            .physical_groups
+            .iter()
+            .find(|(_, group)| group.cluster.as_ref() == Some(&cluster))
+            .map(|(slot, _)| slot.clone());
+        let member = managed::new_slot_name();
+        PhysicalSlot::Shared {
+            cluster,
+            slot: existing.unwrap_or_else(|| member.clone()),
+            member,
+        }
+    }
+
+    /// Reserve all recovered members before any worker can acknowledge WAL,
+    /// including members whose source or checkpoint is currently unavailable.
+    pub fn reserve_physical(&mut self, binding: &PhysicalSlot) {
+        self.physical_groups
+            .entry(binding.name().to_owned())
+            .or_insert_with(|| Group::new(binding.name(), binding.cluster().map(str::to_owned)))
+            .reserve(binding.member());
+    }
+
+    fn forget_physical(&mut self, binding: &PhysicalSlot) {
+        if let Some(group) = self.physical_groups.get(binding.name()) {
+            if group.remove(binding.member()) {
+                self.physical_groups.remove(binding.name());
+            }
+        }
+    }
+
+    fn last_physical(&self, binding: &PhysicalSlot) -> bool {
+        self.physical_groups
+            .get(binding.name())
+            .is_some_and(|g| g.last(binding.member()))
     }
 
     /// The background shutdowns a new connection for `src_uri` has to wait for, as far as this
@@ -310,19 +353,30 @@ impl ReplicationManager {
                     },
                 );
             }
+            let create_slot = !is_recovery && !self.physical_groups.contains_key(slot.name());
+            self.reserve_physical(slot);
+            let group = self.physical_groups.get_mut(slot.name()).unwrap();
+            if group.cluster.is_none() {
+                group.cluster = Some(managed::cluster_key(src_uri).await?);
+            }
+            let registration = group.reserve(slot.member());
             let result = ManagedPhysical::start(
                 &self.table_base_path,
                 src_uri,
-                slot,
+                registration,
                 table_name,
                 components,
                 is_recovery,
+                create_slot,
             )
             .await;
-            if !is_recovery
-                && (result.is_ok() || !managed::bootstrapping(&self.table_base_path, slot).await?)
-            {
-                self.errored_tables.remove(&mooncake_table_id);
+            if !is_recovery {
+                if result.is_ok() {
+                    self.errored_tables.remove(&mooncake_table_id);
+                } else if !managed::bootstrapping(&self.table_base_path, slot.member()).await? {
+                    self.errored_tables.remove(&mooncake_table_id);
+                    self.forget_physical(slot);
+                }
             }
             self.physical.insert(mooncake_table_id, result?);
             // PhysicalMirror checkpoints its seed before returning.
@@ -492,19 +546,18 @@ impl ReplicationManager {
             .is_some_and(|e| e.physical_slot.is_some())
     }
 
-    /// Snapshot candidates under the lock, but do any PostgreSQL work outside
-    /// it. Each slot belongs to a single creation attempt, even on name reuse.
+    /// Snapshot member identities before checking for interrupted copies.
     pub fn physical_cleanup_candidates(&self) -> Vec<(MooncakeTableId, managed::CleanupCandidate)> {
         self.errored_tables
             .iter()
             .filter_map(|(id, table)| {
-                let slot = table.physical_slot.clone()?;
+                let binding = table.physical_slot.clone()?;
                 Some((
                     id.clone(),
                     managed::CleanupCandidate {
                         base: self.table_base_path.clone(),
                         uri: table.src_uri.clone(),
-                        slot,
+                        binding,
                     },
                 ))
             })
@@ -518,8 +571,18 @@ impl ReplicationManager {
     ) -> bool {
         self.errored_tables
             .get(id)
-            .and_then(|e| e.physical_slot.as_deref())
-            == Some(candidate.slot())
+            .and_then(|e| e.physical_slot.as_ref())
+            == Some(&candidate.binding)
+    }
+
+    pub async fn release_failed_bootstrap(
+        &self,
+        candidate: &managed::CleanupCandidate,
+    ) -> Result<()> {
+        if self.last_physical(&candidate.binding) {
+            candidate.release_slot().await?;
+        }
+        Ok(())
     }
 
     pub async fn forget_failed_bootstrap(
@@ -535,7 +598,9 @@ impl ReplicationManager {
     }
 
     async fn remove_physical_placeholder(&mut self, id: &MooncakeTableId) {
-        self.errored_tables.remove(id);
+        if let Some(binding) = self.errored_tables.remove(id).and_then(|e| e.physical_slot) {
+            self.forget_physical(&binding);
+        }
         self.pending_recoveries.remove(id);
         errored_tables::remove_marker(&self.table_base_path, id).await;
     }
@@ -705,8 +770,11 @@ impl ReplicationManager {
     /// Return whether the table is tracked by moonlink.
     pub async fn drop_table(&mut self, mooncake_table_id: &MooncakeTableId) -> Result<bool> {
         if let Some(mirror) = self.physical.get_mut(mooncake_table_id) {
-            mirror.remove(&self.table_base_path).await?;
+            let binding = mirror.binding.clone();
+            let last = self.physical_groups[binding.name()].last(binding.member());
+            mirror.remove(&self.table_base_path, last).await?;
             self.physical.remove(mooncake_table_id);
+            self.forget_physical(&binding);
             return Ok(true);
         }
         if let Some(errored) = self.errored_tables.get(mooncake_table_id) {
@@ -715,6 +783,7 @@ impl ReplicationManager {
                     &self.table_base_path,
                     &errored.src_uri,
                     slot,
+                    self.last_physical(slot),
                     Some(&errored.iceberg_table_config),
                 )
                 .await?;
@@ -857,15 +926,28 @@ impl ReplicationManager {
     /// Gracefully shutdown a replication connection by its URI.
     /// If postgres drop all is false, then we will not drop the PostgreSQL publication and replication slot,
     /// which allows for recovery from the PostgreSQL replication slot.
-    pub fn shutdown_connection(&mut self, uri: &str, postgres_drop_all: bool) {
-        self.physical.retain(|_, mirror| {
-            if mirror.uri == uri {
-                mirror.shutdown(postgres_drop_all);
-                false
-            } else {
-                true
+    pub async fn shutdown_connection(&mut self, uri: &str, postgres_drop_all: bool) {
+        let ids: Vec<_> = self
+            .physical
+            .iter()
+            .filter(|(_, m)| m.uri == uri)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let mirror = self.physical.get_mut(&id).unwrap();
+            mirror.stop().await;
+            let binding = mirror.binding.clone();
+            if postgres_drop_all && self.last_physical(&binding) {
+                if let Err(error) = managed::drop_slot(uri, binding.name()).await {
+                    warn!(slot = %binding.name(), %error, "failed to drop physical slot during shutdown");
+                    continue;
+                }
             }
-        });
+            self.physical.remove(&id);
+            if postgres_drop_all {
+                self.forget_physical(&binding);
+            }
+        }
         if let Some(key) = self.uri_keys.get(uri).cloned() {
             self.shutdown_connection_by_key(&key, postgres_drop_all);
         }

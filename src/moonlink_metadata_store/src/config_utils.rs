@@ -70,7 +70,7 @@ impl MooncakeTableConfigForPersistence {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MoonlinkTableConfigForPersistence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    physical_slot: Option<String>,
+    physical_slot: Option<moonlink::PhysicalSlot>,
     /// Mooncake table configuration.
     mooncake_table_config: MooncakeTableConfigForPersistence,
     /// Iceberg table configuration.
@@ -199,9 +199,25 @@ mod tests {
     }
 
     #[test]
+    fn shared_slot_and_private_checkpoint_round_trip() {
+        let config = MoonlinkTableConfig {
+            physical_slot: Some(moonlink::PhysicalSlot::Shared {
+                cluster: "1234/5432".into(),
+                slot: "shared".into(),
+                member: "private".into(),
+            }),
+            ..Default::default()
+        };
+        let json = parse_moonlink_table_config(config.clone()).unwrap();
+        assert_eq!(deserialize_moonlink_table_config(json).unwrap(), config);
+    }
+
+    #[test]
     fn physical_slot_survives_restart_and_legacy_configs_stay_logical() {
         let config = MoonlinkTableConfig {
-            physical_slot: Some("moonlink_physical_example".into()),
+            physical_slot: Some(moonlink::PhysicalSlot::Legacy(
+                "moonlink_physical_example".into(),
+            )),
             ..Default::default()
         };
         let mut json = parse_moonlink_table_config(config.clone()).unwrap();

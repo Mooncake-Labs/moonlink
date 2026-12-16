@@ -27,7 +27,7 @@ pub use filesystem::accessor_config::{
 };
 pub use filesystem::storage_config::StorageConfig;
 pub use index::index_merge_config::FileIndexMergeConfig;
-pub use mooncake_table::table_config::TableConfig as MoonlinkTableConfig;
+pub use mooncake_table::table_config::{PhysicalSlot, TableConfig as MoonlinkTableConfig};
 pub use mooncake_table::table_event_manager::TableEventManager;
 pub use mooncake_table::table_status::TableSnapshotStatus;
 pub use mooncake_table::table_status_reader::TableStatusReader;

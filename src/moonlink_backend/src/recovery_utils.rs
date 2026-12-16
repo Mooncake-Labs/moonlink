@@ -130,6 +130,11 @@ pub(super) async fn recover_all_tables(
     // or, for a transient reason, as pending and retried (see [`retry_pending_recoveries`]).
     // No slot advances until every table is restored or pending.
     replication_manager.set_hold_all_slots(true);
+    for entry in &table_metadata_entries {
+        if let Some(binding) = &entry.moonlink_table_config.physical_slot {
+            replication_manager.reserve_physical(binding);
+        }
+    }
     let mut pending = Vec::new();
     let mut recovered_table_ids = Vec::new();
     for (index, mut cur_metadata_entry) in table_metadata_entries.into_iter().enumerate() {
@@ -178,7 +183,7 @@ pub(super) async fn recover_all_tables(
                 .await;
             continue;
         }
-        // Physical mirrors have independent slots and start during registration.
+        // Physical mirrors attach to their cluster stream during registration.
         if physical_slot.is_none() {
             unique_uris.insert(cur_metadata_entry.src_table_uri.clone());
         }
@@ -426,9 +431,9 @@ async fn cleanup_interrupted_bootstraps(
 ) {
     let candidates = manager.read().await.physical_cleanup_candidates();
     for (id, candidate) in candidates {
-        // Release PostgreSQL resources outside the lock, then check
-        // that a concurrent DROP and CREATE did not reuse this name.
-        match candidate.release_if_interrupted().await {
+        // Probe files without a manager lock. Serialize the final slot
+        // release with joining a group or replacing a table by name.
+        match candidate.interrupted().await {
             Ok(false) => continue,
             Err(e) => {
                 warn!(slot = %candidate.slot(), error = %e, "physical bootstrap cleanup will retry");
@@ -438,6 +443,10 @@ async fn cleanup_interrupted_bootstraps(
         }
         let mut guard = manager.write().await;
         if !guard.owns_failed_bootstrap(&id, &candidate) {
+            continue;
+        }
+        if let Err(e) = guard.release_failed_bootstrap(&candidate).await {
+            warn!(slot = %candidate.slot(), error = %e, "physical slot cleanup will retry");
             continue;
         }
         let Some(store) = metadata_store.upgrade() else {
