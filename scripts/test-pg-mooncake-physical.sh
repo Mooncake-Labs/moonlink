@@ -6,7 +6,13 @@ library=${1:?pass the path to libpg_mooncake.so}
 image=${PG_MOONCAKE_IMAGE:-mooncakelabs/pg_mooncake:18-v0.3}
 export POSTGRES_PASSWORD
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-id=$(docker create -e POSTGRES_PASSWORD "$image" -c wal_level=replica -c max_prepared_transactions=10)
+settings=(-c max_prepared_transactions=10)
+case "${2:-}" in
+    "") settings+=(-c wal_level=replica) ;;
+    --migration) ;; # ALTER SYSTEM must be able to change wal_level.
+    *) echo "Usage: $0 libpg_mooncake.so [--migration]" >&2; exit 2 ;;
+esac
+id=$(docker create -e POSTGRES_PASSWORD "$image" "${settings[@]}")
 work=$(mktemp -d)
 cleanup() {
     if (( $? )); then docker logs --tail 40 "$id" >&2 || true; fi
@@ -65,6 +71,55 @@ compare_rows() {
 
 docker start "$id" >/dev/null
 wait_for_database
+if [[ "${2:-}" == --migration ]]; then
+    pgmc_sql -c "ALTER SYSTEM SET wal_level='logical'"
+    docker restart "$id" >/dev/null
+    wait_for_database
+    expect_sql 'SHOW wal_level' logical
+    pgmc_sql <<'SQL'
+CREATE EXTENSION pg_mooncake CASCADE;
+CREATE EXTENSION pageinspect;
+CREATE TABLE src(id int PRIMARY KEY);
+INSERT INTO src VALUES (1);
+SQL
+    # An uncommitted loopback CREATE can block logical slot creation forever.
+    pgmc_sql -c "CALL mooncake.create_table('legacy','src')" &
+    creating=$!
+    for attempt in {1..60}; do
+        if ! kill -0 "$creating" 2>/dev/null; then break; fi
+        sleep 0.5
+    done
+    if kill -0 "$creating" 2>/dev/null; then
+        echo 'Timed out waiting for the logical mirror' >&2
+        exit 1
+    fi
+    wait "$creating"
+    expect_sql 'SELECT slot_type FROM pg_replication_slots' logical
+    pgmc_sql <<'SQL'
+CALL mooncake.create_table('replacement','src',NULL,'{"replication":"physical"}');
+INSERT INTO src VALUES (2);
+CALL mooncake.create_snapshot('legacy');
+CALL mooncake.create_snapshot('replacement');
+SQL
+    expect_sql 'SELECT id FROM legacy ORDER BY id' $'1\n2'
+    expect_sql 'SELECT id FROM replacement ORDER BY id' $'1\n2'
+    pgmc_sql -c 'DROP TABLE legacy'
+    expect_sql 'SELECT slot_type FROM pg_replication_slots' physical
+    expect_sql 'SELECT count(*) FROM pg_publication' 0
+    pgmc_sql -c "ALTER SYSTEM SET wal_level='replica'"
+    docker restart "$id" >/dev/null
+    wait_for_database
+    expect_sql 'SHOW wal_level' replica
+    slot=$(pgmc_sql -c 'SELECT slot_name FROM pg_replication_slots')
+    wait_for_slot
+    expect_sql 'INSERT INTO src VALUES(3);
+SELECT id FROM replacement ORDER BY id' $'1\n2\n3'
+    pgmc_sql -c 'DROP TABLE replacement'
+    expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
+    expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 0
+    echo 'PASS logical creation, migration, replica-only restart and cleanup'
+    exit 0
+fi
 expect_sql 'SHOW wal_level' replica
 pgmc_sql <<'SQL'
 CREATE EXTENSION pg_mooncake CASCADE;

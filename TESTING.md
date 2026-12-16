@@ -99,11 +99,16 @@ cp Cargo.lock "$work/pg_mooncake/"
     cargo +1.90.0 build --release --lib
 )
 "$root/scripts/test-pg-mooncake-physical.sh" "$work/pg_mooncake/target/release/libpg_mooncake.so"
+"$root/scripts/test-pg-mooncake-physical.sh" "$work/pg_mooncake/target/release/libpg_mooncake.so" --migration
 ```
 
 The script installs the library into a new container based on `mooncakelabs/pg_mooncake:18-v0.3`. It uses the extension's own background worker and SQL API. Network access is needed for DuckDB's Iceberg extension. The test publishes no ports, uses no existing database, and removes the test container and its anonymous volume on exit.
 
-The patch targets the pinned extension source above. It keeps the destination DDL private until the create RPC succeeds. Without it a server crash during the initial copy can leave an empty SQL relation. PostgreSQL and Moonlink still commit separately. If the connection dies after registration but before SQL commit is confirmed, inspect both `to_regclass('public.events_mirror')` and `mooncake.list_tables()`. When the name is free, retrying the same create lets pg_mooncake reconcile a leftover registration. Never delete a slot based on its prefix alone.
+The default run uses only `wal_level=replica`. The separate `--migration` case starts a logical mirror, adds a physical mirror and retires the logical one. After a restart at `wal_level=replica`, the physical mirror must serve both old and new rows.
+
+The patch targets the pinned extension source above. For physical mirrors it keeps the destination DDL private until the create RPC succeeds. Without it a server crash during the initial copy can leave an empty SQL relation. Logical slot creation waits for earlier writing transactions, so that path still commits its DDL before registration.
+
+PostgreSQL and Moonlink still commit separately. If the connection dies after registration but before SQL commit is confirmed, inspect both `to_regclass('public.events_mirror')` and `mooncake.list_tables()`. When the name is free, retrying the same create lets pg_mooncake reconcile a leftover registration. Never delete a slot based on its prefix alone.
 
 #### What the regressions establish
 
