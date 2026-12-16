@@ -6,9 +6,12 @@ library=${1:?pass the path to libpg_mooncake.so}
 image=${PG_MOONCAKE_IMAGE:-mooncakelabs/pg_mooncake:18-v0.3}
 export POSTGRES_PASSWORD
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
-id=$(docker create -e POSTGRES_PASSWORD "$image" -c wal_level=replica)
+id=$(docker create -e POSTGRES_PASSWORD "$image" -c wal_level=replica -c max_prepared_transactions=10)
+work=$(mktemp -d)
 cleanup() {
     if (( $? )); then docker logs --tail 40 "$id" >&2 || true; fi
+    rm -f "$work/source" "$work/live" "$work/iceberg"
+    rmdir "$work"
     docker rm -fv "$id" >/dev/null
 }
 trap cleanup EXIT
@@ -41,12 +44,32 @@ wait_for_slot() {
     return 1
 }
 
+# The generated text contains no field/record delimiters or NULL sentinel.
+# Keep duplicate rows and compare full bytes, including out-of-line values.
+compare_rows() {
+    local table=$1
+    local path="/var/lib/postgresql/18/mooncake/postgres/public.$1_mirror"
+    pgmc_sql -P null='__NULL__' -c "SELECT id,v FROM $table" | LC_ALL=C sort >"$work/source"
+    pgmc_sql -P null='__NULL__' -c "SELECT id,v FROM $1_mirror" | LC_ALL=C sort >"$work/live"
+    cmp "$work/source" "$work/live"
+    pgmc_sql -P null='__NULL__' -c "SELECT * FROM duckdb.query(\$\$SELECT id,v FROM iceberg_scan('$path')\$\$)" |
+        LC_ALL=C sort >"$work/iceberg"
+    if ! cmp "$work/source" "$work/iceberg"; then
+        wc -lc "$work/source" "$work/iceberg"
+        LC_ALL=C comm -3 "$work/source" "$work/iceberg" | cut -c 1-50 | sed -n '1,20p'
+        pgmc_sql -c 'SELECT commit_lsn,flush_lsn FROM mooncake.list_tables()'
+        return 1
+    fi
+    echo "PASS $table full PostgreSQL, live mirror and Iceberg comparison ($(grep -c '^' "$work/source") rows)"
+}
+
 docker start "$id" >/dev/null
 wait_for_database
 expect_sql 'SHOW wal_level' replica
 pgmc_sql <<'SQL'
 CREATE EXTENSION pg_mooncake CASCADE;
 CREATE EXTENSION pageinspect;
+SELECT duckdb.raw_query('INSTALL iceberg');
 CREATE TABLE events(id int PRIMARY KEY, v text);
 ALTER TABLE events ALTER COLUMN v SET STORAGE EXTERNAL;
 INSERT INTO events VALUES (1,'seed'), (2,'delete');
@@ -94,6 +117,9 @@ SQL
 expect_sql "SELECT count(*) FROM pg_replication_slots WHERE slot_type='physical' AND active" 2
 expect_sql 'INSERT INTO other_source VALUES(42);
 SELECT id FROM other_mirror' 42
+pgmc_sql -c 'BEGIN; DROP TABLE other_mirror; ROLLBACK'
+expect_sql 'SELECT id FROM other_mirror' 42
+expect_sql "SELECT count(*) FROM pg_replication_slots WHERE active" 2
 pgmc_sql -c 'DROP TABLE other_mirror'
 expect_sql 'SELECT slot_name FROM pg_replication_slots' "$slot"
 pgmc_sql -c 'CREATE UNLOGGED TABLE invalid_source(id int)'
@@ -115,8 +141,12 @@ wait_for_database
 wait_for_slot
 expect_sql "INSERT INTO events VALUES (8,'restart');
 SELECT id FROM events_mirror ORDER BY id" $'1\n4\n5\n6\n7\n8'
+# A fresh session must also flush the commits already visible to readers.
+pgmc_sql -c "CALL mooncake.create_snapshot('events_mirror')"
+expect_sql 'SELECT commit_lsn=flush_lsn FROM mooncake.list_tables()' t
 expect_sql 'SELECT slot_name FROM pg_replication_slots' "$slot"
 expect_sql 'SELECT count(*) FROM pg_publication' 0
+compare_rows events
 pgmc_sql -c 'DROP TABLE events_mirror'
 expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
 expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 0
@@ -126,3 +156,111 @@ expect_sql 'SELECT count(*) FROM events_mirror' 6
 pgmc_sql -c 'DROP TABLE events_mirror'
 expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
 echo 'PASS server crash, slot reuse, DROP and recreation'
+
+# Check duplicate identity without a primary key, NULLs, toasted seed and
+# updates, rolled back changes, and two-phase visibility.
+pgmc_sql <<'SQL'
+CREATE TABLE bag(id int, v text);
+ALTER TABLE bag ALTER COLUMN v SET STORAGE EXTERNAL;
+INSERT INTO bag VALUES (NULL,NULL),(NULL,NULL),(1,''),(1,''),(2,repeat('s',80000));
+CALL mooncake.create_table('bag_mirror','bag');
+BEGIN;
+INSERT INTO bag SELECT i,md5(i::text) FROM generate_series(3,4098) i;
+UPDATE bag SET v=repeat('y',90000) WHERE id=2;
+SAVEPOINT discard;
+DELETE FROM bag;
+ROLLBACK TO discard;
+COMMIT;
+BEGIN;
+INSERT INTO bag VALUES(5000,'prepared');
+PREPARE TRANSACTION 'visible_on_commit';
+BEGIN;
+UPDATE bag SET v='rolled back' WHERE id=2;
+PREPARE TRANSACTION 'never_visible';
+SQL
+expect_sql "INSERT INTO bag VALUES (5001,'fence');
+SELECT count(*) FROM bag_mirror WHERE id=5000 OR v='rolled back'" 0
+pgmc_sql <<'SQL'
+ROLLBACK PREPARED 'never_visible';
+COMMIT PREPARED 'visible_on_commit';
+DELETE FROM bag WHERE id%5=1 AND id>1;
+VACUUM bag;
+INSERT INTO bag SELECT i,repeat('z',2048) FROM generate_series(6000,6255) i;
+SQL
+expect_sql "INSERT INTO bag VALUES (9000,'fence');
+SELECT count(*) FROM bag_mirror WHERE id=5000;
+CALL mooncake.create_snapshot('bag_mirror')" 1
+compare_rows bag
+pgmc_sql -c 'DROP TABLE bag_mirror'
+expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
+
+# Deny new SQL sessions only after the slot has been reserved. Cleanup must
+# still work with the connection that reserved it. The lock and the database
+# live only in this disposable container.
+pgmc_sql -c 'CREATE TABLE bootstrap_source (id integer)'
+wait_for_lock() {
+    local mode=$1 granted=$2
+    for attempt in {1..60}; do
+        if [[ "$(pgmc_sql -c "SELECT count(*) FROM pg_locks WHERE relation='bootstrap_source'::regclass AND mode='$mode' AND granted=$granted")" == 1 ]]; then return; fi
+        sleep 0.05
+    done
+    echo "Timed out waiting for $mode on bootstrap_source" >&2
+    return 1
+}
+block_create() {
+    pgmc_sql -c 'BEGIN; LOCK TABLE bootstrap_source IN ROW EXCLUSIVE MODE; SELECT pg_sleep(45)' >/dev/null 2>&1 &
+    blocker=$!
+    wait_for_lock RowExclusiveLock true
+    pgmc_sql -c "CALL mooncake.create_table('blocked_mirror','bootstrap_source')" >/dev/null 2>&1 &
+    creating=$!
+    wait_for_lock ShareLock false
+    expect_sql 'SELECT count(*) FROM pg_replication_slots' 1
+    expect_sql "SELECT to_regclass('blocked_mirror') IS NULL" t
+}
+
+block_create
+locker=$(pgmc_sql -c "SELECT pid FROM pg_locks WHERE relation='bootstrap_source'::regclass AND mode='RowExclusiveLock' AND granted")
+pgmc_sql -d template1 -c 'ALTER DATABASE postgres ALLOW_CONNECTIONS false'
+pgmc_sql -d template1 -c "SELECT pg_terminate_backend($locker,5000)" >/dev/null
+wait "$blocker" || true
+if wait "$creating"; then
+    echo 'Bootstrap unexpectedly succeeded while new connections were disabled' >&2
+    exit 1
+fi
+pgmc_sql -d template1 -c 'ALTER DATABASE postgres ALLOW_CONNECTIONS true'
+expect_sql "SELECT to_regclass('blocked_mirror') IS NULL" t
+expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
+expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 0
+echo 'PASS failed bootstrap released the slot even when new sessions were refused'
+
+# Lose the whole process after the slot exists but before the seed starts.
+# The worker must find the pending CREATE after restart without an RPC call.
+block_create
+pending=$(pgmc_sql -c 'SELECT slot_name FROM pg_replication_slots')
+state=/var/lib/postgresql/18/mooncake/physical
+docker exec -u postgres "$id" test -f "$state/$pending/bootstrap.pending"
+docker kill "$id" >/dev/null
+wait "$blocker" || true
+wait "$creating" || true
+docker start "$id" >/dev/null
+wait_for_database
+for attempt in {1..60}; do
+    if docker exec -u postgres "$id" test ! -e "$state/$pending"; then break; fi
+    sleep 0.5
+done
+expect_sql "SELECT to_regclass('blocked_mirror') IS NULL" t
+expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
+expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 0
+pgmc_sql -c "CALL mooncake.create_table('blocked_mirror','bootstrap_source')"
+pgmc_sql -c 'DROP TABLE blocked_mirror'
+echo 'PASS interrupted CREATE across server crash and immediate name reuse'
+
+expect_sql 'SELECT count(*) FROM pg_replication_slots' 0
+expect_sql 'SELECT count(*) FROM pg_stat_replication' 0
+expect_sql 'SELECT count(*) FROM pg_publication' 0
+expect_sql 'SELECT count(*) FROM pg_prepared_xacts' 0
+expect_sql 'SELECT count(*) FROM mooncake.list_tables()' 0
+expect_sql "SELECT count(*) FROM pg_class WHERE relname IN ('events_mirror','bag_mirror','blocked_mirror','other_mirror','invalid_mirror')" 0
+leftover=$(docker exec -u postgres "$id" find "$state" -mindepth 1 -print -quit)
+[[ -z "$leftover" ]] || { echo "Unexpected state $leftover" >&2; exit 1; }
+echo 'PASS no remaining slots, senders, publications, prepared transactions, mirrors or private state'

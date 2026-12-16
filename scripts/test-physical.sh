@@ -5,7 +5,7 @@ tests=(cargo test --locked -p moonlink_connectors --features physical-integratio
 if [[ "${1:-}" == "--service" ]]; then
     shift
     tests=(cargo test --locked -p moonlink_service --lib --features postgres-integration)
-    args=(test::postgres::physical_service_without_logical_decoding -- --ignored --exact --nocapture)
+    args=(test::postgres::physical:: -- --ignored --nocapture)
     if (( $# == 0 )); then set -- 18; fi
 elif [[ "${1:-}" == "--stress" || "${1:-}" == "--freshness" || "${1:-}" == "--history" ]]; then
     case "$1" in
@@ -45,6 +45,7 @@ test_version() (
     docker exec -u postgres "$id" psql -c "CREATE EXTENSION pageinspect; SELECT version(), current_setting('wal_level')"
     address="$(docker port "$id" 5432/tcp)"
     export DATABASE_URL="postgresql://postgres:$POSTGRES_PASSWORD@$address/postgres?sslmode=disable"
+    export MOONLINK_BOOTSTRAP_TEST_URI="postgresql://postgres:$POSTGRES_PASSWORD@$address/ml_bootstrap?sslmode=disable"
     "${tests[@]}" "${args[@]}"
 )
 

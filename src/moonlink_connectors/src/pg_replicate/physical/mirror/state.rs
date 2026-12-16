@@ -29,6 +29,17 @@ pub(super) struct Store {
 }
 
 impl Store {
+    // A zero-byte SQLite file is created before the first transaction
+    // commits. Its existence alone is not evidence of a durable seed.
+    pub fn recover(dir: &Path) -> Result<(Self, Option<Checkpoint>)> {
+        const MISSING: &str = "physical checkpoint missing; drop and re-create the mirror";
+        if !dir.join("physical.sqlite").try_exists()? {
+            return Err(Invalid(MISSING));
+        }
+        let (store, checkpoint) = Self::open(dir)?;
+        Ok((store, Some(checkpoint.ok_or(Invalid(MISSING))?)))
+    }
+
     pub fn open(dir: &Path) -> Result<(Self, Option<Checkpoint>)> {
         fs::create_dir_all(dir)?;
         let writer_lock = File::options()
@@ -420,6 +431,21 @@ mod tests {
         );
         assert_eq!(store.remove((42, 1)).unwrap(), b"committed");
         assert!(store.remove((42, 2)).is_err());
+    }
+
+    #[test]
+    fn managed_restart_requires_a_committed_checkpoint() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        assert!(Store::recover(dir).is_err());
+        assert!(!dir.join("physical.sqlite").exists());
+        File::create(dir.join("physical.sqlite")).unwrap();
+        assert!(Store::recover(dir).is_err());
+        let (store, _) = Store::open(dir).unwrap();
+        store.save(&checkpoint()).unwrap();
+        drop(store);
+        let (_, recovered) = Store::recover(dir).unwrap();
+        assert_eq!(recovered.unwrap().position, checkpoint().position);
     }
 
     #[test]

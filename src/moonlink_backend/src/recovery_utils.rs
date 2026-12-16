@@ -418,12 +418,50 @@ pub(crate) fn placeholder_names(
     (names(errored), names(pending))
 }
 
+/// Failed initial copies can still hold a physical slot. A live mirror or
+/// one with a committed checkpoint must never be treated as a failed copy.
+async fn cleanup_interrupted_bootstraps(
+    manager: &RwLock<ReplicationManager>,
+    metadata_store: &Weak<dyn MetadataStoreTrait>,
+) {
+    let candidates = manager.read().await.physical_cleanup_candidates();
+    for (id, candidate) in candidates {
+        // Release PostgreSQL resources outside the lock, then check
+        // that a concurrent DROP and CREATE did not reuse this name.
+        match candidate.release_if_interrupted().await {
+            Ok(false) => continue,
+            Err(e) => {
+                warn!(slot = %candidate.slot(), error = %e, "physical bootstrap cleanup will retry");
+                continue;
+            }
+            Ok(true) => {}
+        }
+        let mut guard = manager.write().await;
+        if !guard.owns_failed_bootstrap(&id, &candidate) {
+            continue;
+        }
+        let Some(store) = metadata_store.upgrade() else {
+            return;
+        };
+        if let Err(e) = store.delete_table_metadata(&id.database, &id.table).await {
+            if !crate::is_missing_metadata(&e) {
+                warn!(table = %id, error = %e, "physical metadata cleanup will retry");
+                continue;
+            }
+        }
+        if let Err(e) = guard.forget_failed_bootstrap(&id, &candidate).await {
+            warn!(table = %id, error = %e, "physical state cleanup will retry");
+        }
+    }
+}
+
 /// Every minute (first shortly after startup): warn about mirrors that are not served after a
 /// restart, and advance the slot of each database whose remaining mirrors are all errored
 /// placeholders, which a replication loop would otherwise do (by design, errored mirrors do not
 /// hold WAL). Nothing is advanced while any mirror is pending: it may need any slot.
 pub(crate) fn watch_placeholders(
     replication_manager: Weak<RwLock<ReplicationManager>>,
+    metadata_store: Weak<dyn MetadataStoreTrait>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -431,7 +469,15 @@ pub(crate) fn watch_placeholders(
             let Some(manager) = replication_manager.upgrade() else {
                 return;
             };
-            let placeholders = manager.read().await.placeholders();
+            cleanup_interrupted_bootstraps(&manager, &metadata_store).await;
+            let guard = manager.read().await;
+            let placeholders = guard.placeholders();
+            let uris: HashSet<String> = placeholders
+                .iter()
+                .filter(|(id, _, pending)| !*pending && !guard.is_physical_placeholder(id))
+                .map(|(_, uri, _)| uri.clone())
+                .collect();
+            drop(guard);
             let (errored_names, pending_names) = placeholder_names(&placeholders);
             if !errored_names.is_empty() {
                 warn!(mirrors = ?errored_names, "mirrors in the errored state receive no changes; drop and re-create them");
@@ -439,13 +485,6 @@ pub(crate) fn watch_placeholders(
             if !pending_names.is_empty() {
                 warn!(mirrors = ?pending_names, "mirrors not available yet are retried; their databases' slots are held, so the source retains WAL meanwhile");
             } else {
-                let guard = manager.read().await;
-                let uris: HashSet<String> = placeholders
-                    .iter()
-                    .filter(|(id, _, pending)| !*pending && !guard.is_physical_placeholder(id))
-                    .map(|(_, uri, _)| uri.clone())
-                    .collect();
-                drop(guard);
                 for uri in uris {
                     let Ok(identity) =
                         moonlink_connectors::pg_replicate::SourceIdentity::identify(&uri).await

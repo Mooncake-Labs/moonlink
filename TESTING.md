@@ -78,7 +78,7 @@ Two rules for these suites:
 The RPC test runs the service against disposable PostgreSQL instances with `wal_level=replica`. It checks the two-argument creation defaults, automatic slot reservation, absence of publications, savepoints, fenced reads, snapshot and drop. It requires Docker and the Moonlink toolchain.
 
 ```sh
-scripts/test-physical.sh --service 17 18
+scripts/test-physical.sh --service 14 15 16 17 18 19
 ```
 
 For the full SQL regression, build the extension with this checkout as its Moonlink dependency. The example uses a temporary copy of the upstream extension, Linux, PostgreSQL 18 server development headers, libclang, OpenSSL development headers and Rust 1.90.0. The resulting shared library must match the Docker runtime architecture. No SQL or RPC adapter is used.
@@ -88,6 +88,7 @@ root=$PWD
 work=$(mktemp -d)
 git clone --no-recurse-submodules https://github.com/Mooncake-Labs/pg_mooncake.git "$work/pg_mooncake"
 git -C "$work/pg_mooncake" checkout --detach cc86f5fe845c8e65e2bb2a15bc80f819c3899db7
+git -C "$work/pg_mooncake" apply "$root/scripts/pg-mooncake-transactional-create.patch"
 mkdir -p "$work/pg_mooncake/moonlink"
 git archive HEAD | tar -xf - -C "$work/pg_mooncake/moonlink"
 cp Cargo.lock "$work/pg_mooncake/"
@@ -100,7 +101,20 @@ cp Cargo.lock "$work/pg_mooncake/"
 "$root/scripts/test-pg-mooncake-physical.sh" "$work/pg_mooncake/target/release/libpg_mooncake.so"
 ```
 
-The script installs the library into a new container based on `mooncakelabs/pg_mooncake:18-v0.3`. It uses the extension's own background worker and SQL API. It tests walsender loss, crash recovery, TOAST, independent mirror slots, failed creation cleanup and dropping and re-creating the same mirror. Network access is needed for the normal DuckDB extension install. The test publishes no ports, uses no existing database, and removes the test container and its anonymous volume on exit.
+The script installs the library into a new container based on `mooncakelabs/pg_mooncake:18-v0.3`. It uses the extension's own background worker and SQL API. Network access is needed for DuckDB's Iceberg extension. The test publishes no ports, uses no existing database, and removes the test container and its anonymous volume on exit.
+
+The patch targets the pinned extension source above. It keeps the destination DDL private until the create RPC succeeds. Without it a server crash during the initial copy can leave an empty SQL relation. PostgreSQL and Moonlink still commit separately. If the connection dies after registration but before SQL commit is confirmed, inspect both `to_regclass('public.events_mirror')` and `mooncake.list_tables()`. When the name is free, retrying the same create lets pg_mooncake reconcile a leftover registration. Never delete a slot based on its prefix alone.
+
+#### What the regressions establish
+
+| Failure or workload | Required observation |
+| --- | --- |
+| Block the seed lock after reservation and refuse new connections | The original session releases the slot. The failed SQL table stays invisible. |
+| Also terminate the original session | Once connections resume, the watcher removes only the recorded slot and private files. An unrelated physical slot survives and the same mirror name works again. |
+| Kill PostgreSQL during initial copy | On restart the unfinished SQL relation, slot, and private state disappear without a client issuing DROP. |
+| Kill the WAL sender, then crash PostgreSQL with a completed mirror | The same slot resumes. After a live read, a fresh session requests a snapshot and a direct Iceberg scan includes every visible row. |
+| Duplicate rows, NULL, TOAST, savepoints, prepared commits and aborts, VACUUM and inserts | Sorted PostgreSQL, mirror and Iceberg results match byte for byte, including multiplicity. The generated text avoids the test delimiters and NULL token. |
+| Roll back a DROP, then commit a DROP | Rollback preserves the mirror. Final cleanup leaves zero slots, senders, publications, prepared transactions, SQL mirror relations and private checkpoint directories. |
 
 To build an image that defaults to `wal_level=replica` for a new PostgreSQL data directory, use the shared library from the same build.
 

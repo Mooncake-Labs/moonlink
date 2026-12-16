@@ -1,0 +1,102 @@
+--- a/src/functions.rs
++++ b/src/functions.rs
+@@ -25,8 +25,22 @@
+     let src = parse_table(src);
+     let dst_uri = get_loopback_uri();
+     let src_uri = src_uri.unwrap_or(&dst_uri).to_owned();
+-    let mut client = create_mooncake_table(&dst.quoted(), &dst_uri, &src.quoted(), &src_uri);
+-    let created_oid = relation_oid(&mut client, &dst.quoted());
++    let (mut client, sql) = mirror_ddl(&dst.quoted(), &dst_uri, &src.quoted(), &src_uri);
++    // Keep the table private until Moonlink accepts the mirror. If either
++    // backend dies during bootstrap, the loopback transaction rolls back.
++    let mut ddl = client.transaction().unwrap_or_else(|e| {
++        error!(
++            "mooncake.create_table failed to start DDL: {}",
++            libpq_cause(&e)
++        )
++    });
++    ddl.batch_execute(&sql).unwrap_or_else(|e| {
++        error!(
++            "mooncake.create_table failed: could not create {}: {}",
++            dst.quoted(),
++            libpq_cause(&e)
++        )
++    });
+     let table_config = table_config.unwrap_or("{}").to_owned();
+     let result = remove_orphan(&dst).and_then(|cleanup_error| {
+         rpc!(
+@@ -43,24 +57,18 @@
+         })
+     });
+     if let Err(e) = result {
+-        // Otherwise the new mirror table stays readable while moonlink has no table, or a stale one, behind it. The
+-        // table is created on a separate connection, so another session may have replaced it by now: drop it only if
+-        // the name still refers to the table this call created.
+-        if created_oid.is_some() && relation_oid(&mut client, &dst.quoted()) == created_oid {
+-            if let Err(drop_error) = client.simple_query(&format!("DROP TABLE {}", dst.quoted())) {
+-                warning!(
+-                    "could not drop {} after the failed create_table: {drop_error}",
+-                    dst.quoted()
+-                );
+-            }
+-        } else {
+-            warning!(
+-                "did not drop {} after the failed create_table: it is not the table this call created",
+-                dst.quoted()
+-            );
+-        }
++        drop(ddl);
+         error!("mooncake.create_table failed: {e}");
+     }
++    // A disconnect during COMMIT is ambiguous. Never drop by name on that
++    // path. A retry on a free name runs remove_orphan before registration.
++    ddl.commit().unwrap_or_else(|e| {
++        error!(
++            "could not confirm creation of {}: {}. Check the table and mooncake.list_tables() before retrying",
++            dst.quoted(),
++            libpq_cause(&e)
++        )
++    });
+ }
+
+ /// The Postgres mirror table was just created, so its name was free: anything moonlink still has registered under
+@@ -242,16 +250,8 @@
+     result
+ }
+
+-/// The oid `quoted_name` currently refers to on `client`'s server, if any.
+-fn relation_oid(client: &mut Client, quoted_name: &str) -> Option<i64> {
+-    client
+-        .query_one("SELECT to_regclass($1)::oid::int8", &[&quoted_name])
+-        .ok()
+-        .and_then(|row| row.get(0))
+-}
+-
+-/// Creates the Postgres mirror table and returns the connection it was created on.
+-fn create_mooncake_table(dst: &str, dst_uri: &str, src: &str, src_uri: &str) -> Client {
++/// Read source columns and return the destination connection and DDL.
++fn mirror_ddl(dst: &str, dst_uri: &str, src: &str, src_uri: &str) -> (Client, String) {
+     let tls_connector = TlsConnector::new()
+         .unwrap_or_else(|e| error!("mooncake.create_table failed: could not set up TLS: {e}"));
+     let make_tls_connector = MakeTlsConnector::new(tls_connector);
+@@ -294,16 +294,10 @@
+         client = connect(dst_uri, "this server");
+     }
+
+-    let create_table_query = format!("CREATE TABLE {dst} ({columns}) USING mooncake");
+-    client
+-        .simple_query(&create_table_query)
+-        .unwrap_or_else(|e| {
+-            error!(
+-                "mooncake.create_table failed: could not create {dst}: {}",
+-                libpq_cause(&e)
+-            )
+-        });
+-    client
++    (
++        client,
++        format!("CREATE TABLE {dst} ({columns}) USING mooncake"),
++    )
+ }
+
+ /// The server's message for an error the server reported, else the client-side error.

@@ -48,8 +48,8 @@ jobs:
           --features physical-integration -- --skip physical_test::
       - name: PostgreSQL 14 through 19 with wal_level=replica
         run: scripts/test-physical.sh
-      - name: Create and drop a mirror through the service with wal_level=replica
-        run: scripts/test-physical.sh --service 18
+      - name: Service bootstrap failures, fresh-session snapshots and cleanup on PostgreSQL 14–19
+        run: scripts/test-physical.sh --service 14 15 16 17 18 19
       - name: Crash recovery, reconnect and Iceberg parity under load
         env:
           PHYSICAL_STRESS_DEBUG: "1"

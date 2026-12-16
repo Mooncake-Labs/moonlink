@@ -173,8 +173,20 @@ impl PhysicalMirror {
         slot: &str,
         name: TableName,
         directory: &Path,
+        components: TableComponents,
+        temporal: TemporalMode,
+    ) -> Result<Self> {
+        Self::open_inner(uri, slot, name, directory, components, temporal, false).await
+    }
+
+    pub(super) async fn open_inner(
+        uri: &str,
+        slot: &str,
+        name: TableName,
+        directory: &Path,
         mut components: TableComponents,
         temporal: TemporalMode,
+        require_checkpoint: bool,
     ) -> Result<Self> {
         let (client, connection) = ReplicationClient::connect(uri, false).await?;
         tokio::spawn(async move {
@@ -183,8 +195,14 @@ impl PhysicalMirror {
         let client = &client.postgres_client;
         let directory_path = directory;
         let directory = directory.to_owned();
-        let (mut store, previous) =
-            tokio::task::spawn_blocking(move || Store::open(&directory)).await??;
+        let (mut store, previous) = tokio::task::spawn_blocking(move || {
+            if require_checkpoint {
+                Store::recover(&directory)
+            } else {
+                Store::open(&directory)
+            }
+        })
+        .await??;
         let quoted = name.as_quoted_identifier();
         // A short SHARE lock fences earlier writers, including prepared
         // transactions. A second connection takes a repeatable-read snapshot

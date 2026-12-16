@@ -295,7 +295,22 @@ impl ReplicationManager {
                 object_storage_cache: self.object_storage_cache.clone(),
                 moonlink_table_config: moonlink_table_config.clone(),
             };
-            let mirror = ManagedPhysical::start(
+            // A cancelled CREATE must remain droppable in this process too.
+            // The manager is write-locked until registration succeeds or fails.
+            if !is_recovery {
+                self.errored_tables.insert(
+                    mooncake_table_id.clone(),
+                    ErroredTable {
+                        physical_slot: Some(slot.clone()),
+                        message: "physical bootstrap interrupted; drop and re-create the mirror"
+                            .into(),
+                        iceberg_table_config: moonlink_table_config.iceberg_table_config.clone(),
+                        src_uri: src_uri.to_owned(),
+                        src_table_name: table_name.to_owned(),
+                    },
+                );
+            }
+            let result = ManagedPhysical::start(
                 &self.table_base_path,
                 src_uri,
                 slot,
@@ -303,8 +318,13 @@ impl ReplicationManager {
                 components,
                 is_recovery,
             )
-            .await?;
-            self.physical.insert(mooncake_table_id, mirror);
+            .await;
+            if !is_recovery
+                && (result.is_ok() || !managed::bootstrapping(&self.table_base_path, slot).await?)
+            {
+                self.errored_tables.remove(&mooncake_table_id);
+            }
+            self.physical.insert(mooncake_table_id, result?);
             // PhysicalMirror checkpoints its seed before returning.
             return Ok(None);
         }
@@ -470,6 +490,54 @@ impl ReplicationManager {
         self.errored_tables
             .get(id)
             .is_some_and(|e| e.physical_slot.is_some())
+    }
+
+    /// Snapshot candidates under the lock, but do any PostgreSQL work outside
+    /// it. Each slot belongs to a single creation attempt, even on name reuse.
+    pub fn physical_cleanup_candidates(&self) -> Vec<(MooncakeTableId, managed::CleanupCandidate)> {
+        self.errored_tables
+            .iter()
+            .filter_map(|(id, table)| {
+                let slot = table.physical_slot.clone()?;
+                Some((
+                    id.clone(),
+                    managed::CleanupCandidate {
+                        base: self.table_base_path.clone(),
+                        uri: table.src_uri.clone(),
+                        slot,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub fn owns_failed_bootstrap(
+        &self,
+        id: &MooncakeTableId,
+        candidate: &managed::CleanupCandidate,
+    ) -> bool {
+        self.errored_tables
+            .get(id)
+            .and_then(|e| e.physical_slot.as_deref())
+            == Some(candidate.slot())
+    }
+
+    pub async fn forget_failed_bootstrap(
+        &mut self,
+        id: &MooncakeTableId,
+        candidate: &managed::CleanupCandidate,
+    ) -> Result<()> {
+        if self.owns_failed_bootstrap(id, candidate) {
+            candidate.remove_private_state().await?;
+            self.remove_physical_placeholder(id).await;
+        }
+        Ok(())
+    }
+
+    async fn remove_physical_placeholder(&mut self, id: &MooncakeTableId) {
+        self.errored_tables.remove(id);
+        self.pending_recoveries.remove(id);
+        errored_tables::remove_marker(&self.table_base_path, id).await;
     }
 
     /// Whether a replication connection is open for the source `key`.
@@ -650,9 +718,7 @@ impl ReplicationManager {
                     Some(&errored.iceberg_table_config),
                 )
                 .await?;
-                self.errored_tables.remove(mooncake_table_id);
-                self.pending_recoveries.remove(mooncake_table_id);
-                errored_tables::remove_marker(&self.table_base_path, mooncake_table_id).await;
+                self.remove_physical_placeholder(mooncake_table_id).await;
                 return Ok(true);
             }
         }

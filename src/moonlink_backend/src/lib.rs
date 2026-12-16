@@ -83,7 +83,7 @@ pub struct MoonlinkBackend {
     // Directory used to store union read temporary files.
     temp_files_dir: String,
     // Metadata storage accessor.
-    metadata_store_accessor: Box<dyn MetadataStoreTrait>,
+    metadata_store_accessor: Arc<dyn MetadataStoreTrait>,
 
     replication_manager: Arc<RwLock<ReplicationManager>>,
 
@@ -169,7 +169,11 @@ impl MoonlinkBackend {
         )
         .await?;
         let replication_manager = Arc::new(RwLock::new(replication_manager));
-        recovery_utils::watch_placeholders(Arc::downgrade(&replication_manager));
+        let metadata_store_accessor: Arc<dyn MetadataStoreTrait> = metadata_store_accessor.into();
+        recovery_utils::watch_placeholders(
+            Arc::downgrade(&replication_manager),
+            Arc::downgrade(&metadata_store_accessor),
+        );
         if !pending_recoveries.is_empty() {
             recovery_utils::retry_pending_recoveries(
                 Arc::downgrade(&replication_manager),
@@ -216,8 +220,13 @@ impl MoonlinkBackend {
             let manager = self.replication_manager.read().await;
             manager.get_table_reader(&mooncake_table_id)?
         };
-        // Resolve the LSN first, without any manager lock: `lsn` is the end of the caller's last
-        // transaction, which need not be a commit of this table.
+        // A fresh pg_mooncake session can request LSN 0. Fence the table's
+        // known commits once, or an older successful flush can satisfy this
+        // request while newer rows are already visible in the buffer.
+        let (_, observed_commit, _) = table_reader.lsn_status();
+        let lsn = lsn.max(observed_commit);
+        // The caller's own transaction may have written only unrelated WAL.
+        // Resolve its position without a manager lock.
         let timeout = self.lsn_wait_timeout();
         let target_lsn =
             match tokio::time::timeout(timeout, table_reader.wait_for_lsn_coverage(lsn)).await {
@@ -320,7 +329,7 @@ impl MoonlinkBackend {
             if let Err(error) = manager
                 .add_table(
                     &src_uri,
-                    mooncake_table_id,
+                    mooncake_table_id.clone(),
                     &src_table_name,
                     &mut cur_moonlink_table_config,
                     self.read_state_filepath_remap.clone(),
@@ -328,9 +337,13 @@ impl MoonlinkBackend {
                 )
                 .await
             {
-                self.metadata_store_accessor
-                    .delete_table_metadata(&database, &table)
-                    .await?;
+                // A failed rollback still owns a WAL reservation. Keep its
+                // durable record so the watcher and a later DROP can retry.
+                if !manager.is_physical_placeholder(&mooncake_table_id) {
+                    self.metadata_store_accessor
+                        .delete_table_metadata(&database, &table)
+                        .await?;
+                }
                 return Err(error.into());
             }
             return Ok(());

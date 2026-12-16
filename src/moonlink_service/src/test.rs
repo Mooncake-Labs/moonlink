@@ -200,63 +200,7 @@ mod postgres {
         rows
     }
 
-    /// Run on a fresh cluster so every publication and slot is attributable to this call.
-    #[tokio::test]
-    #[serial]
-    #[ignore = "scripts/test-physical.sh --service"]
-    async fn physical_service_without_logical_decoding() {
-        let pg = pg::connect().await;
-        let table = "service_physical_test";
-        let level: String = pg.query_one("SHOW wal_level", &[]).await.unwrap().get(0);
-        assert_eq!(level, "replica");
-        pg::create_source_table(&pg, table, 2).await;
-        let service = TestService::start().await;
-        let mut stream = service.connect().await;
-        create_mirror_table(&mut stream, table, "{}").await.unwrap();
-        let row = pg
-            .query_one(
-                "SELECT slot_name FROM pg_replication_slots WHERE slot_type='physical'
-                AND active AND NOT temporary AND plugin IS NULL",
-                &[],
-            )
-            .await
-            .unwrap();
-        let slot: String = row.get(0);
-        assert!(slot.starts_with("moonlink_physical_"));
-        let publication = pg
-            .query_opt("SELECT 1 FROM pg_publication LIMIT 1", &[])
-            .await
-            .unwrap();
-        assert!(publication.is_none());
-        pg.batch_execute(
-            "BEGIN;
-            INSERT INTO service_physical_test VALUES (3,'commit');
-            SAVEPOINT discard;
-            INSERT INTO service_physical_test VALUES (4,'abort');
-            ROLLBACK TO discard;
-            COMMIT;",
-        )
-        .await
-        .unwrap();
-        let lsn = pg::current_wal_lsn(&pg).await;
-        assert_eq!(scan_row_count(&mut stream, table, lsn).await, 3);
-        moonlink_rpc::create_snapshot(&mut stream, DATABASE.into(), table.into(), lsn)
-            .await
-            .unwrap();
-        moonlink_rpc::drop_table(&mut stream, DATABASE.into(), table.into())
-            .await
-            .unwrap();
-        assert!(pg
-            .query_opt("SELECT 1 FROM pg_replication_slots LIMIT 1", &[])
-            .await
-            .unwrap()
-            .is_none());
-        assert!(moonlink_rpc::list_tables(&mut stream)
-            .await
-            .unwrap()
-            .is_empty());
-        pg::drop_source_table(&pg, table).await;
-    }
+    mod physical;
 
     #[tokio::test]
     #[serial]

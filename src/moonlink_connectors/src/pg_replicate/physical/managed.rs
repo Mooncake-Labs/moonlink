@@ -10,9 +10,17 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::watch, task::JoinHandle, time::sleep};
+use tokio_postgres::Client;
 use tracing::{error, warn};
 
 const PREFIX: &str = "moonlink_physical_";
+// A failed or interrupted CREATE may have reserved WAL but never owned the
+// destination. Never reopen it or remove pre-existing Iceberg files on DROP.
+const BOOTSTRAPPING: &str = "bootstrap.pending";
+
+pub(crate) async fn bootstrapping(base: &str, slot: &str) -> Result<bool> {
+    Ok(tokio::fs::try_exists(directory(base, slot)?.join(BOOTSTRAPPING)).await?)
+}
 
 pub fn new_slot_name() -> String {
     format!("{PREFIX}{}", uuid::Uuid::new_v4().simple())
@@ -34,10 +42,9 @@ pub async fn default_to_physical(uri: &str) -> Result<bool> {
 }
 
 fn directory(base: &str, slot: &str) -> Result<PathBuf> {
-    if !slot
-        .strip_prefix(PREFIX)
-        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
+    if !slot.strip_prefix(PREFIX).is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
         return Err(Error::table_errored(
             "invalid service physical slot in metadata",
         ));
@@ -69,20 +76,80 @@ struct Source {
 
 impl Source {
     async fn open(&self, recovery: bool) -> Result<PhysicalMirror> {
-        if recovery && !tokio::fs::try_exists(self.directory.join("physical.sqlite")).await? {
+        if recovery && tokio::fs::try_exists(self.directory.join(BOOTSTRAPPING)).await? {
             return Err(Error::table_errored(
-                "physical checkpoint missing; drop and re-create the mirror",
+                "interrupted physical bootstrap; drop and re-create the mirror",
             ));
         }
-        PhysicalMirror::open(
+        PhysicalMirror::open_inner(
             &self.uri,
             &self.slot,
             self.name.clone(),
             &self.directory,
             self.components.clone(),
+            super::TemporalMode::Native,
+            recovery,
         )
         .await
         .map_err(connector_error)
+    }
+
+    async fn bootstrap(&self) -> Result<PhysicalMirror> {
+        let control = connect_control_client(&self.uri).await?;
+        // Never reuse private state from another creation attempt.
+        tokio::fs::create_dir_all(self.directory.parent().unwrap()).await?;
+        tokio::fs::create_dir(&self.directory).await?;
+        let pending = self.directory.join(BOOTSTRAPPING);
+        tokio::fs::File::create_new(&pending)
+            .await?
+            .sync_all()
+            .await?;
+
+        // Keep the creating session until the seed has completed. A source
+        // that denies new connections must still be able to release its WAL.
+        let result = control
+            .query_one(
+                "SELECT slot_name FROM pg_catalog.pg_create_physical_replication_slot($1, true)",
+                &[&self.slot],
+            )
+            .await;
+        // A definite refusal (including a duplicate name) grants no
+        // ownership. A lost response leaves the outcome uncertain.
+        let result = match result {
+            Err(e) if e.as_db_error().is_some() => {
+                tokio::fs::remove_file(&pending).await?;
+                tokio::fs::remove_dir(&self.directory).await?;
+                return Err(e.into());
+            }
+            other => other,
+        };
+        let open = async {
+            result?;
+            let mirror = self.open(false).await?;
+            tokio::fs::remove_file(&pending).await?;
+            Ok::<_, Error>(mirror)
+        }
+        .await;
+        let Err(failure) = open else {
+            return open;
+        };
+        if let Err(e) = self.rollback(&control).await {
+            return Err(Error::table_errored(&format!(
+                "{failure}; cleanup of physical slot {} is pending: {e}",
+                self.slot
+            )));
+        }
+        Err(failure)
+    }
+
+    async fn rollback(&self, control: &Client) -> Result<()> {
+        if let Err(e) = release_slot(control, &self.slot).await {
+            if !control.is_closed() {
+                return Err(e);
+            }
+            drop_slot(&self.uri, &self.slot).await?;
+        }
+        remove_files(&self.directory, None).await
     }
 
     async fn serve(self, mut mirror: PhysicalMirror, readers: watch::Sender<Handles>) {
@@ -170,24 +237,10 @@ impl ManagedPhysical {
             directory,
             components,
         };
-        if !recovery {
-            let client = connect_control_client(uri).await?;
-            client.query_one(
-                "SELECT slot_name FROM pg_catalog.pg_create_physical_replication_slot($1, true)",
-                &[&slot],
-            ).await?;
-        }
-        let mirror = match source.open(recovery).await {
-            Ok(mirror) => mirror,
-            Err(e) => {
-                if !recovery {
-                    // Never remove an existing Iceberg table on failed bootstrap.
-                    if let Err(cleanup) = cleanup(base, uri, slot, None).await {
-                        warn!(%slot, error = %cleanup, "failed to release physical slot after bootstrap error");
-                    }
-                }
-                return Err(e);
-            }
+        let mirror = if recovery {
+            source.open(true).await?
+        } else {
+            source.bootstrap().await?
         };
         let (tx, handles) = watch::channel(Handles::new(&mirror));
         let task = tokio::spawn(source.serve(mirror, tx));
@@ -226,8 +279,45 @@ impl ManagedPhysical {
     }
 }
 
+/// An errored or pending mirror may still own a valid checkpoint. Only an
+/// interrupted initial copy can release WAL without an explicit DROP.
+pub struct CleanupCandidate {
+    pub(crate) base: String,
+    pub(crate) uri: String,
+    pub(crate) slot: String,
+}
+
+impl CleanupCandidate {
+    pub fn slot(&self) -> &str {
+        &self.slot
+    }
+
+    pub async fn release_if_interrupted(&self) -> Result<bool> {
+        if !bootstrapping(&self.base, &self.slot).await? {
+            return Ok(false);
+        }
+        tokio::time::timeout(Duration::from_secs(10), drop_slot(&self.uri, &self.slot))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "physical slot cleanup timed out",
+                )
+            })??;
+        Ok(true)
+    }
+
+    pub(crate) async fn remove_private_state(&self) -> Result<()> {
+        remove_files(&directory(&self.base, &self.slot)?, None).await
+    }
+}
+
 async fn drop_slot(uri: &str, slot: &str) -> Result<()> {
     let client = connect_control_client(uri).await?;
+    release_slot(&client, slot).await
+}
+
+async fn release_slot(client: &Client, slot: &str) -> Result<()> {
     let mut retries = 0;
     loop {
         match client
@@ -246,6 +336,9 @@ async fn drop_slot(uri: &str, slot: &str) -> Result<()> {
                 retries += 1;
                 sleep(Duration::from_millis(50)).await;
             }
+            // A concurrent explicit DROP may have released our slot after
+            // pg_replication_slots was read but before the function ran.
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_OBJECT) => break,
             result => {
                 result?;
                 break;
@@ -265,6 +358,15 @@ pub(crate) async fn cleanup(
 ) -> Result<()> {
     let dir = directory(base, slot)?;
     drop_slot(uri, slot).await?;
+    let iceberg = if bootstrapping(base, slot).await? {
+        None
+    } else {
+        iceberg
+    };
+    remove_files(&dir, iceberg).await
+}
+
+async fn remove_files(dir: &Path, iceberg: Option<&IcebergTableConfig>) -> Result<()> {
     let lock = match std::fs::OpenOptions::new()
         .write(true)
         .open(dir.join("writer.lock"))
@@ -289,9 +391,14 @@ pub(crate) async fn cleanup(
     if let Some(config) = iceberg {
         errored_tables::drop_iceberg_table_files(config).await?;
     }
-    if lock.is_some() {
-        tokio::fs::remove_dir_all(dir).await?;
+    // A failed CREATE can stop before Store::open creates writer.lock.
+    // Keep the lock, if present, through removal of the private directory.
+    match tokio::fs::remove_dir_all(dir).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+    drop(lock);
     Ok(())
 }
 
@@ -307,11 +414,30 @@ mod tests {
             .starts_with("/root/physical"));
         for invalid in [
             "other_slot",
+            "moonlink_physical_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             "../outside",
             "moonlink_physical_../../data",
             "moonlink_physical_",
         ] {
             assert!(directory("/root", invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_before_writer_lock_is_idempotent_and_scoped() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().to_str().unwrap();
+        let slot = new_slot_name();
+        let dir = directory(base, &slot).unwrap();
+        let sibling = directory(base, &new_slot_name()).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(dir.join(BOOTSTRAPPING), []).unwrap();
+        assert!(bootstrapping(base, &slot).await.unwrap());
+        for _ in 0..2 {
+            remove_files(&dir, None).await.unwrap();
+            assert!(!dir.exists());
+            assert!(sibling.exists());
         }
     }
 }
