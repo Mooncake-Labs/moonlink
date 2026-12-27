@@ -2443,7 +2443,7 @@ dependencies = [
  "tokio",
  "tokio-bitstream-io",
  "tracing",
- "typed-builder 0.23.0",
+ "typed-builder 0.24.1",
  "url",
  "uuid",
 ]
@@ -4712,6 +4712,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "syn"
+version = "3.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a94fe7f87ab77057b1672484e386eb8645b0b9b59db4ee8caca9ee41997aef2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
 name = "sync_wrapper"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5177,11 +5188,11 @@ dependencies = [
 
 [[package]]
 name = "typed-builder"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d0dd654273fc253fde1df4172c31fb6615cf8b041d3a4008a028ef8b1119e66"
+checksum = "5e6619d85bf6e929bd602f18127b6101df6f9aa6d03104d4d2a74da6ebfd649c"
 dependencies = [
- "typed-builder-macro 0.23.0",
+ "typed-builder-macro 0.24.1",
 ]
 
 [[package]]
@@ -5197,13 +5208,13 @@ dependencies = [
 
 [[package]]
 name = "typed-builder-macro"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "016c26257f448222014296978b2c8456e2cad4de308c35bdb1e383acd569ef5b"
+checksum = "b6bcdf80cc87e234c4bfd68f577af7c0fa6950ce70545e58c9a9dee6d694a203"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.108",
+ "syn 3.0.11",
 ]
 
 [[package]]
